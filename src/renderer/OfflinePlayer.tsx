@@ -649,6 +649,7 @@ export function OfflinePlayer({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    host,
   )
 }
