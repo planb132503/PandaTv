@@ -78,6 +78,7 @@ class LocalProxyServer(
                 gson = gson,
                 playlistProvider = { id -> synchronized(playlistLock) { playlists[id] } },
                 sessionKey = sessionKey,
+                appContext = context,
             ).also { offlineManagerRef = it }
         }
     private val running = AtomicBoolean(false)
@@ -86,8 +87,6 @@ class LocalProxyServer(
     private val workers: ExecutorService = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "panda-local-proxy-worker").apply {
             isDaemon = true
-            // Media seeks and source switches abort in-flight loopback requests. A failed socket
-            // write must never reach Android's default uncaught handler, which kills the process.
             setUncaughtExceptionHandler { _, _ -> }
         }
     }
@@ -97,7 +96,6 @@ class LocalProxyServer(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 32
     }
 
-    // Initialize on the first proxy worker, so reading the CA bundle stays off the UI thread.
     private val httpClient by lazy {
         val builder = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -107,7 +105,6 @@ class LocalProxyServer(
             .followSslRedirects(true)
         val assets = context?.assets
         if (assets != null && Build.VERSION.SDK_INT in Build.VERSION_CODES.N..Build.VERSION_CODES.N_MR1) {
-            // Android 7 lacks roots used by some media CDNs. Use the same trust anchors as TV.
             runCatching {
                 val trust = assets.open("cacerts.pem").use { TlsCompat.buildCompositeTrustManager(it).first }
                 val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
@@ -150,14 +147,8 @@ class LocalProxyServer(
                         try {
                             handleClient(client)
                         } catch (_: Throwable) {
-                            // Client aborts (seek/source switch), timeouts and malformed requests are
-                            // routine for a media proxy and must stay silent.
                         } finally {
-                            try {
-                                client.close()
-                            } catch (_: Exception) {
-                                // The peer already closed the socket.
-                            }
+                            try { client.close() } catch (_: Exception) { }
                         }
                     }
                 } catch (_: IOException) {
@@ -180,11 +171,7 @@ class LocalProxyServer(
         casting?.close()
         tvBox?.close()
         running.set(false)
-        try {
-            serverSocket?.close()
-        } catch (_: IOException) {
-            // ignore
-        }
+        try { serverSocket?.close() } catch (_: IOException) { }
         serverSocket = null
         port = 0
         updater?.shutdown()
@@ -262,86 +249,57 @@ class LocalProxyServer(
                     } catch (_: Exception) { writeResponse(output, 502, corsHeaders(), ByteArray(0)) }
                 }
                 req.path == "/__panda/fetch" && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleProxyFetch(req, output)
                 }
                 req.path.startsWith("/__panda/img/") && req.method == "GET" -> {
-                    val tokenPart = req.path.removePrefix("/__panda/img/")
-                    if (tokenPart != sessionKey) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (req.path.removePrefix("/__panda/img/") != sessionKey) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleImageProxy(req, output)
                 }
                 req.path == "/__panda/playlist" && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleRegisterPlaylist(req, output)
                 }
                 req.path.startsWith("/__panda/playlist/") && req.method == "GET" -> handleGetPlaylist(req, output)
                 req.path.startsWith("/__panda/seg/") && req.method == "GET" -> {
-                    val tokenPart = req.path.removePrefix("/__panda/seg/")
-                    if (tokenPart != sessionKey) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (req.path.removePrefix("/__panda/seg/") != sessionKey) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleSegmentProxy(req, output)
                 }
                 req.path.startsWith("/__panda/storage/") -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleStorage(req, output)
                 }
                 req.path.startsWith("/__panda/native/") && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleNativeAction(req, output)
                 }
                 req.path.startsWith("/__panda/cast/") && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, emptyMap(), ByteArray(0))
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, emptyMap(), ByteArray(0)); return }
                     handleCasting(req, output)
                 }
                 req.path == "/__panda/update/download" && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleUpdateDownload(req, output)
                 }
                 req.path == "/__panda/update/status" && req.method == "GET" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleUpdateStatus(output)
                 }
                 req.path == "/__panda/update/install" && req.method == "POST" -> {
-                    if (!isAuthorizedHeader(req)) {
-                        writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-                        return
-                    }
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return }
                     handleUpdateInstall(output)
                 }
                 req.path == "/__panda/offline/list" && req.method == "GET" -> {
                     if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
-                    val payload = JsonObject().apply { add("items", offlineManager.listTasks()) }
-                    writeJson(output, 200, payload)
+                    writeJson(output, 200, JsonObject().apply { add("items", offlineManager.listTasks()) })
                 }
                 req.path == "/__panda/offline/start" && req.method == "POST" -> {
                     if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
                     handleOfflineStart(req, output)
+                }
+                req.path == "/__panda/offline/pause" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflinePause(req, output)
                 }
                 req.path == "/__panda/offline/cancel" && req.method == "POST" -> {
                     if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
@@ -362,6 +320,10 @@ class LocalProxyServer(
                 req.path == "/__panda/offline/config" && req.method == "POST" -> {
                     if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
                     handleOfflineConfig(req, output)
+                }
+                req.path == "/__panda/offline/progress" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineProgress(req, output)
                 }
                 req.path.startsWith("/__panda/offline/file/") && (req.method == "GET" || req.method == "HEAD") -> {
                     handleOfflineFile(req, output)
@@ -434,9 +396,7 @@ class LocalProxyServer(
                 if (pair.isEmpty()) continue
                 val eq = pair.indexOf('=')
                 if (eq >= 0) {
-                    val k = urlDecode(pair.substring(0, eq))
-                    val v = urlDecode(pair.substring(eq + 1))
-                    query[k] = v
+                    query[urlDecode(pair.substring(0, eq))] = urlDecode(pair.substring(eq + 1))
                 } else {
                     query[urlDecode(pair)] = ""
                 }
@@ -459,26 +419,19 @@ class LocalProxyServer(
             addProperty("arch", arch)
             addProperty("origin", origin)
         }
-        writeResponse(
-            output,
-            200,
-            mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"),
-            gson.toJson(obj).toByteArray(StandardCharsets.UTF_8),
-        )
+        writeResponse(output, 200, mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"), gson.toJson(obj).toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun handleProxyFetch(req: HttpReq, output: OutputStream) {
         val json = try {
             JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
         } catch (_: Exception) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid JSON".toByteArray())
-            return
+            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid JSON".toByteArray()); return
         }
 
         val url = json.get("url")?.asString ?: ""
         if (!isHttpUrl(url)) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid URL".toByteArray())
-            return
+            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid URL".toByteArray()); return
         }
         val method = (json.get("method")?.asString ?: "GET").uppercase(Locale.US)
         val timeoutMs = json.get("timeoutMs")?.asLong?.coerceIn(1000L, 45_000L) ?: 8500L
@@ -488,13 +441,9 @@ class LocalProxyServer(
         val bodyStr = if (json.has("body") && !json.get("body").isJsonNull) json.get("body").asString else null
 
         val reqBuilder = Request.Builder().url(url)
-        if (publicOnly && method != "GET" && method != "POST") {
-            writeResponse(output, 400, emptyMap(), ByteArray(0))
-            return
-        }
+        if (publicOnly && method != "GET" && method != "POST") { writeResponse(output, 400, emptyMap(), ByteArray(0)); return }
         if (publicOnly && method == "POST" && bodyStr != null && bodyStr.toByteArray(StandardCharsets.UTF_8).size > MAX_ROUTE_BYTES) {
-            writeResponse(output, 400, emptyMap(), ByteArray(0))
-            return
+            writeResponse(output, 400, emptyMap(), ByteArray(0)); return
         }
         val customHeaders = json.getAsJsonObject("headers")
         var contentType: String? = null
@@ -511,8 +460,7 @@ class LocalProxyServer(
             reqBuilder.header("Sec-Fetch-Mode", "cors")
         }
         if (method == "POST") {
-            val mediaType = (contentType ?: "application/json; charset=utf-8").toMediaTypeOrNull()
-            reqBuilder.post((bodyStr ?: "").toRequestBody(mediaType))
+            reqBuilder.post((bodyStr ?: "").toRequestBody((contentType ?: "application/json; charset=utf-8").toMediaTypeOrNull()))
         } else {
             reqBuilder.get()
         }
@@ -535,9 +483,7 @@ class LocalProxyServer(
                     if (lower == "set-cookie") continue
                     lowerHeaders[lower] = resp.header(name) ?: ""
                 }
-                if (setCookies.isNotEmpty()) {
-                    lowerHeaders["set-cookie"] = setCookies.joinToString("; ")
-                }
+                if (setCookies.isNotEmpty()) lowerHeaders["set-cookie"] = setCookies.joinToString("; ")
 
                 var bytes = if (publicOnly) {
                     resp.body?.source()?.let { source ->
@@ -547,56 +493,34 @@ class LocalProxyServer(
                 } else resp.body?.bytes() ?: ByteArray(0)
                 if (!publicOnly && decompress == "br" && bytes.isNotEmpty()) {
                     val decoded = decompressBrotli(bytes)
-                    if (decoded != null && decoded.isNotEmpty()) {
-                        bytes = decoded
-                    }
+                    if (decoded != null && decoded.isNotEmpty()) bytes = decoded
                 }
 
-                writeResponse(
-                    output,
-                    200,
-                    mapOf(
-                        "Content-Type" to "application/octet-stream",
-                        "X-Upstream-Status" to resp.code.toString(),
-                        "X-Upstream-Url" to resp.request.url.toString(),
-                        "X-Upstream-Headers" to gson.toJson(lowerHeaders),
-                        "Cache-Control" to "no-store",
-                    ),
-                    bytes,
-                )
+                writeResponse(output, 200, mapOf(
+                    "Content-Type" to "application/octet-stream",
+                    "X-Upstream-Status" to resp.code.toString(),
+                    "X-Upstream-Url" to resp.request.url.toString(),
+                    "X-Upstream-Headers" to gson.toJson(lowerHeaders),
+                    "Cache-Control" to "no-store",
+                ), bytes)
             }
         } catch (e: Exception) {
-            val msg = (e.message ?: "Network request failed").toByteArray(StandardCharsets.UTF_8)
-            writeResponse(
-                output,
-                200,
-                mapOf(
-                    "Content-Type" to "text/plain; charset=utf-8",
-                    "X-Upstream-Status" to "0",
-                    "X-Upstream-Url" to url,
-                    "Cache-Control" to "no-store",
-                ),
-                msg,
-            )
+            writeResponse(output, 200, mapOf(
+                "Content-Type" to "text/plain; charset=utf-8",
+                "X-Upstream-Status" to "0",
+                "X-Upstream-Url" to url,
+                "Cache-Control" to "no-store",
+            ), (e.message ?: "Network request failed").toByteArray(StandardCharsets.UTF_8))
         }
     }
 
     private fun handleImageProxy(req: HttpReq, output: OutputStream) {
         val rawUrl = req.query["u"]?.let { decodeBase64Url(it) } ?: ""
-        if (!isHttpUrl(rawUrl)) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid image URL".toByteArray())
-            return
-        }
-        val upstream = Request.Builder()
-            .url(rawUrl)
+        if (!isHttpUrl(rawUrl)) { writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid image URL".toByteArray()); return }
+        val upstream = Request.Builder().url(rawUrl)
             .header("Referer", "https://movie.douban.com/")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-            )
-            .header("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
-            .build()
-
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+            .header("Accept", "image/webp,image/apng,image/*,*/*;q=0.8").build()
         try {
             httpClient.newCall(upstream).execute().use { resp ->
                 val data = resp.body?.bytes() ?: ByteArray(0)
@@ -613,35 +537,21 @@ class LocalProxyServer(
 
     private fun handleRegisterPlaylist(req: HttpReq, output: OutputStream) {
         val text = String(req.body, StandardCharsets.UTF_8)
-        if (text.isEmpty()) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Empty playlist".toByteArray())
-            return
-        }
+        if (text.isEmpty()) { writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Empty playlist".toByteArray()); return }
         val id = UUID.randomUUID().toString().lowercase(Locale.US)
-        synchronized(playlistLock) {
-            playlists[id] = text
-        }
-        writeResponse(
-            output,
-            200,
-            mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"),
-            "{\"id\":\"$id\"}".toByteArray(StandardCharsets.UTF_8),
-        )
+        synchronized(playlistLock) { playlists[id] = text }
+        writeResponse(output, 200, mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"), "{\"id\":\"$id\"}".toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun handleGetPlaylist(req: HttpReq, output: OutputStream) {
         val tail = req.path.removePrefix("/__panda/playlist/")
         val slash = tail.indexOf('/')
         if (slash <= 0 || tail.substring(0, slash) != sessionKey) {
-            writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray())
-            return
+            writeResponse(output, 401, mapOf("Content-Type" to "text/plain"), "Unauthorized".toByteArray()); return
         }
         val id = tail.substring(slash + 1).removeSuffix(".m3u8")
         val text = synchronized(playlistLock) { playlists[id] }
-        if (text == null) {
-            writeResponse(output, 404, mapOf("Content-Type" to "text/plain"), "Not Found".toByteArray())
-            return
-        }
+        if (text == null) { writeResponse(output, 404, mapOf("Content-Type" to "text/plain"), "Not Found".toByteArray()); return }
         val headers = LinkedHashMap<String, String>(corsHeaders()).apply {
             put("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
             put("Cache-Control", "no-store")
@@ -651,10 +561,7 @@ class LocalProxyServer(
 
     private fun handleCasting(req: HttpReq, output: OutputStream) {
         val controller = casting
-        if (controller == null || req.body.size > 16_384) {
-            writeResponse(output, 400, emptyMap(), ByteArray(0))
-            return
-        }
+        if (controller == null || req.body.size > 16_384) { writeResponse(output, 400, emptyMap(), ByteArray(0)); return }
         try {
             val action = req.path.removePrefix("/__panda/cast/")
             val payload = JsonParser.parseString(req.body.toString(Charsets.UTF_8)).asJsonObject
@@ -689,8 +596,7 @@ class LocalProxyServer(
     private fun castPlaylist(url: HttpUrl): String? {
         val prefix = "/__panda/playlist/$sessionKey/"
         if (!isOwnMediaAddress(url) || url.query != null || !url.encodedPath.startsWith(prefix) || !url.encodedPath.endsWith(".m3u8")) return null
-        val id = url.encodedPath.removePrefix(prefix).removeSuffix(".m3u8")
-        return playlists[id]
+        return playlists[url.encodedPath.removePrefix(prefix).removeSuffix(".m3u8")]
     }
 
     private fun castSegment(reference: String): HttpUrl? = reference.toHttpUrlOrNull()?.takeIf { url ->
@@ -700,11 +606,8 @@ class LocalProxyServer(
 
     private fun serveCastMedia(socket: Socket, media: CastMedia, fetched: CountDownLatch) {
         socket.soTimeout = 4_000
-        val req = try {
-            readHttpRequest(BufferedInputStream(socket.getInputStream()), mediaOnly = true)
-        } catch (_: HttpReadException) {
-            return
-        } ?: return
+        val req = try { readHttpRequest(BufferedInputStream(socket.getInputStream()), mediaOnly = true) }
+        catch (_: HttpReadException) { return } ?: return
         val output = socket.getOutputStream()
         val playlist = media.playlists[req.path]
         val resource = media.resources[req.path]
@@ -731,23 +634,15 @@ class LocalProxyServer(
         val live = publicOnly && req.query["live"] == "1"
         val mediaUrl = rawUrl.toHttpUrlOrNull()
         if (mediaUrl == null || !isHttpUrl(rawUrl)) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid segment URL".toByteArray())
-            return
+            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid segment URL".toByteArray()); return
         }
         val reqBuilder = Request.Builder()
             .url(if (live) liveReloadUrl(mediaUrl, req.query) else mediaUrl)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
-            )
-        req.query["r"]?.let { decodeBase64Url(it) }?.takeIf { it.isNotEmpty() }?.let { ref ->
-            reqBuilder.header("Referer", ref)
-        }
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
+        req.query["r"]?.let { decodeBase64Url(it) }?.takeIf { it.isNotEmpty() }?.let { reqBuilder.header("Referer", it) }
         if (publicOnly) {
-            req.query["a"]?.let { decodeBase64Url(it) }?.takeIf { it.length in 1..1024 && it.all { char -> char in ' '..'~' } }
-                ?.let { reqBuilder.header("User-Agent", it) }
-            req.query["accept"]?.let { decodeBase64Url(it) }?.takeIf { it.length in 1..1024 && it.all { char -> char in ' '..'~' } }
-                ?.let { reqBuilder.header("Accept", it) }
+            req.query["a"]?.let { decodeBase64Url(it) }?.takeIf { it.length in 1..1024 && it.all { char -> char in ' '..'~' } }?.let { reqBuilder.header("User-Agent", it) }
+            req.query["accept"]?.let { decodeBase64Url(it) }?.takeIf { it.length in 1..1024 && it.all { char -> char in ' '..'~' } }?.let { reqBuilder.header("Accept", it) }
         }
         val customHeaders = req.query["h"]?.let(::decodeBase64Url)?.let { encoded ->
             runCatching { JsonParser.parseString(encoded).asJsonObject }.getOrNull()
@@ -756,9 +651,7 @@ class LocalProxyServer(
             val text = value.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString.orEmpty()
             if (isPlaybackHeader(key, text)) reqBuilder.header(key, text)
         }
-        if (!live) req.headers["range"]?.let { range ->
-            reqBuilder.header("Range", range)
-        }
+        if (!live) req.headers["range"]?.let { reqBuilder.header("Range", it) }
         if (req.method == "HEAD") reqBuilder.head()
 
         try {
@@ -772,8 +665,7 @@ class LocalProxyServer(
                         req.query[key]?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{1,1500}")) }?.let { "&$key=$it" } ?: ""
                     }
                     val text = rewriteLive(source.readUtf8(), resp.request.url, "$origin/__panda/seg/$sessionKey?public=1$suffix")
-                    val headers = corsHeaders() + mapOf("Content-Type" to "application/vnd.apple.mpegurl", "Cache-Control" to "no-store")
-                    writeResponse(output, 200, headers, text.toByteArray())
+                    writeResponse(output, 200, corsHeaders() + mapOf("Content-Type" to "application/vnd.apple.mpegurl", "Cache-Control" to "no-store"), text.toByteArray())
                     return
                 }
                 if (publicOnly && (resp.code in 300..399 || resp.header("Content-Type").orEmpty().contains("mpegurl", ignoreCase = true))) {
@@ -781,9 +673,7 @@ class LocalProxyServer(
                 }
                 val body = resp.body
                 val contentLength = resp.header("Content-Length")?.toLongOrNull() ?: body?.contentLength() ?: -1L
-                val range = if (resp.code == 200 && resp.header("Content-Encoding") == null) {
-                    boundedRange(req.headers["range"], contentLength)
-                } else null
+                val range = if (resp.code == 200 && resp.header("Content-Encoding") == null) boundedRange(req.headers["range"], contentLength) else null
                 val status = if (range != null) 206 else resp.code
                 val length = range?.let { it.last - it.first + 1 } ?: contentLength
                 val headers = LinkedHashMap<String, String>(corsHeaders()).apply {
@@ -826,9 +716,7 @@ class LocalProxyServer(
             if (next.scheme != request.url.scheme || next.host != request.url.host || next.port != request.url.port) {
                 nextBuilder.removeHeader("Cookie").removeHeader("Authorization")
             }
-            if (response.code == 303 || (response.code in setOf(301, 302) && request.method == "POST")) {
-                nextBuilder.get()
-            }
+            if (response.code == 303 || (response.code in setOf(301, 302) && request.method == "POST")) nextBuilder.get()
             request = nextBuilder.build()
         }
         throw IOException("Too many upstream redirects")
@@ -836,19 +724,14 @@ class LocalProxyServer(
 
     private fun handleStorage(req: HttpReq, output: OutputStream) {
         val key = urlDecode(req.path.removePrefix("/__panda/storage/"))
-        if (!isValidStorageKey(key)) {
-            writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid key".toByteArray())
-            return
-        }
+        if (!isValidStorageKey(key)) { writeResponse(output, 400, mapOf("Content-Type" to "text/plain"), "Invalid key".toByteArray()); return }
         val target = File(storageRoot, "$key.json")
         when (req.method) {
             "GET" -> {
                 try {
-                    val contents = target.readBytes()
-                    writeResponse(output, 200, mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"), contents)
+                    writeResponse(output, 200, mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"), target.readBytes())
                 } catch (error: IOException) {
-                    val missing = error is FileNotFoundException && !target.exists() && storageRoot.isDirectory &&
-                        storageRoot.list()?.contains(target.name) == false
+                    val missing = error is FileNotFoundException && !target.exists() && storageRoot.isDirectory && storageRoot.list()?.contains(target.name) == false
                     writeResponse(output, if (missing) 404 else 500, mapOf("Content-Type" to "text/plain"), ByteArray(0))
                 }
             }
@@ -857,14 +740,9 @@ class LocalProxyServer(
                     storageRoot.mkdirs()
                     val tmp = File.createTempFile("panda-", ".tmp", storageRoot)
                     try {
-                        FileOutputStream(tmp).use {
-                            it.write(req.body)
-                            it.fd.sync()
-                        }
+                        FileOutputStream(tmp).use { it.write(req.body); it.fd.sync() }
                         replaceStorageFile(tmp, target)
-                    } finally {
-                        tmp.delete()
-                    }
+                    } finally { tmp.delete() }
                     writeResponse(output, 204, emptyMap(), ByteArray(0))
                 } catch (e: Exception) {
                     writeResponse(output, 500, mapOf("Content-Type" to "text/plain"), "Write failed".toByteArray())
@@ -874,7 +752,7 @@ class LocalProxyServer(
         }
     }
 
-    @SuppressLint("NewApi") // SDK 0 is used by the local JVM test stubs.
+    @SuppressLint("NewApi")
     private fun replaceStorageFile(source: File, target: File) {
         if (Build.VERSION.SDK_INT == 0 || Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -885,26 +763,15 @@ class LocalProxyServer(
 
     private fun handleNativeAction(req: HttpReq, output: OutputStream) {
         val name = req.path.removePrefix("/__panda/native/")
-        val payload = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
-        } catch (_: Exception) {
-            JsonObject()
-        }
+        val payload = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) { JsonObject() }
         onNativeAction?.invoke(NativeAction(name, payload))
         writeResponse(output, 204, emptyMap(), ByteArray(0))
     }
 
     private fun handleUpdateDownload(req: HttpReq, output: OutputStream) {
-        val currentUpdater = updater
-        if (currentUpdater == null) {
-            writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") })
-            return
-        }
-        val json = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
-        } catch (_: Exception) {
-            writeJson(output, 400, JsonObject().apply { addProperty("status", "error"); addProperty("error", "Invalid JSON") })
-            return
+        val currentUpdater = updater ?: run { writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") }); return }
+        val json = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("status", "error"); addProperty("error", "Invalid JSON") }); return
         }
         val asset = UpdateAsset(
             name = json.get("name")?.asString ?: "",
@@ -913,37 +780,23 @@ class LocalProxyServer(
             sha256 = (json.get("sha256")?.asString ?: "").lowercase(Locale.US),
         )
         if (!MobileUpdater.validateAsset(asset)) {
-            writeJson(output, 400, JsonObject().apply { addProperty("status", "error"); addProperty("error", "Invalid asset") })
-            return
+            writeJson(output, 400, JsonObject().apply { addProperty("status", "error"); addProperty("error", "Invalid asset") }); return
         }
-        val snapshot = currentUpdater.startDownload(asset)
-        writeJson(output, 200, snapshotToJson(snapshot))
+        writeJson(output, 200, snapshotToJson(currentUpdater.startDownload(asset)))
     }
 
     private fun handleUpdateStatus(output: OutputStream) {
-        val currentUpdater = updater
-        if (currentUpdater == null) {
-            writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") })
-            return
-        }
+        val currentUpdater = updater ?: run { writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") }); return }
         writeJson(output, 200, snapshotToJson(currentUpdater.status()))
     }
 
     private fun handleUpdateInstall(output: OutputStream) {
         val currentUpdater = updater
         val installer = onInstallApk
-        if (currentUpdater == null || installer == null) {
-            writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") })
-            return
-        }
-        val apkFile = currentUpdater.verifiedReadyFile()
-        if (apkFile == null) {
-            writeJson(output, 409, JsonObject().apply { addProperty("status", "not-ready") })
-            return
-        }
+        if (currentUpdater == null || installer == null) { writeJson(output, 501, JsonObject().apply { addProperty("status", "unsupported") }); return }
+        val apkFile = currentUpdater.verifiedReadyFile() ?: run { writeJson(output, 409, JsonObject().apply { addProperty("status", "not-ready") }); return }
         val result = installer.invoke(apkFile)
-        val statusCode = if (result == "launched" || result == "permission") 200 else 500
-        writeJson(output, statusCode, JsonObject().apply { addProperty("status", result) })
+        writeJson(output, if (result == "launched" || result == "permission") 200 else 500, JsonObject().apply { addProperty("status", result) })
     }
 
     private fun snapshotToJson(snapshot: UpdateStateSnapshot): JsonObject = JsonObject().apply {
@@ -955,25 +808,16 @@ class LocalProxyServer(
     }
 
     private fun writeJson(output: OutputStream, status: Int, obj: JsonObject) {
-        writeResponse(
-            output,
-            status,
-            mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"),
-            gson.toJson(obj).toByteArray(StandardCharsets.UTF_8),
-        )
+        writeResponse(output, status, mapOf("Content-Type" to "application/json; charset=utf-8", "Cache-Control" to "no-store"), gson.toJson(obj).toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun handleOfflineStart(req: HttpReq, output: OutputStream) {
-        val json = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
-        } catch (_: Exception) {
-            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid JSON") })
-            return
+        val json = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid JSON") }); return
         }
         val url = json.get("url")?.asString.orEmpty()
         if (!isHttpUrl(url)) {
-            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid URL") })
-            return
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid URL") }); return
         }
         val taskId = json.get("taskId")?.asString.orEmpty().ifBlank { "task_${System.currentTimeMillis()}" }
         val title = json.get("title")?.asString.orEmpty()
@@ -985,55 +829,54 @@ class LocalProxyServer(
         val showId = json.get("showId")?.asString.orEmpty()
         val episode = try { json.get("episode")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0 } catch (_: Exception) { 0 }
         val episodeKey = json.get("episodeKey")?.asString.orEmpty()
-        writeJson(output, 200, offlineManager.startDownload(taskId, title, url, type, headers, showId, episode, episodeKey))
+        val poster = json.get("poster")?.asString.orEmpty()
+        val resume = try { json.get("resume")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false } catch (_: Exception) { false }
+        writeJson(output, 200, offlineManager.startDownload(taskId, title, url, type, headers, showId, episode, episodeKey, poster, resume))
+    }
+
+    private fun handleOfflinePause(req: HttpReq, output: OutputStream) {
+        val taskId = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject.get("taskId")?.asString.orEmpty() } catch (_: Exception) { "" }
+        writeJson(output, 200, JsonObject().apply { addProperty("ok", if (taskId.isEmpty()) false else offlineManager.pauseDownload(taskId)) })
     }
 
     private fun handleOfflineAction(req: HttpReq, output: OutputStream, remove: Boolean) {
-        val taskId = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject.get("taskId")?.asString.orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
+        val taskId = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject.get("taskId")?.asString.orEmpty() } catch (_: Exception) { "" }
         val ok = if (taskId.isEmpty()) false else if (remove) offlineManager.removeDownload(taskId) else offlineManager.cancelDownload(taskId)
         writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
     }
 
     private fun handleOfflineRename(req: HttpReq, output: OutputStream) {
-        val json = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
-        } catch (_: Exception) {
-            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) })
-            return
+        val json = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) }); return
         }
         val taskId = json.get("taskId")?.asString.orEmpty()
         val title = json.get("title")?.asString.orEmpty()
-        val ok = if (taskId.isEmpty() || title.isBlank()) false else offlineManager.renameTask(taskId, title)
-        writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
+        writeJson(output, 200, JsonObject().apply { addProperty("ok", if (taskId.isEmpty() || title.isBlank()) false else offlineManager.renameTask(taskId, title)) })
     }
 
     private fun handleOfflineConfig(req: HttpReq, output: OutputStream) {
-        val json = try {
-            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
-        } catch (_: Exception) {
-            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) })
-            return
+        val json = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) }); return
         }
         val maxTasks = try { json.get("maxTasks")?.takeIf { it.isJsonPrimitive }?.asInt } catch (_: Exception) { null }
         val maxSegments = try { json.get("maxSegments")?.takeIf { it.isJsonPrimitive }?.asInt } catch (_: Exception) { null }
         writeJson(output, 200, offlineManager.updateConfig(maxTasks, maxSegments))
     }
 
+    private fun handleOfflineProgress(req: HttpReq, output: OutputStream) {
+        val json = try { JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) }); return
+        }
+        val taskId = json.get("taskId")?.asString.orEmpty()
+        val position = try { json.get("position")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0 } catch (_: Exception) { 0.0 }
+        val duration = try { json.get("duration")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0 } catch (_: Exception) { 0.0 }
+        writeJson(output, 200, JsonObject().apply { addProperty("ok", if (taskId.isEmpty()) false else offlineManager.updateProgress(taskId, position, duration)) })
+    }
+
     private fun handleOfflineFile(req: HttpReq, output: OutputStream) {
         val parts = req.path.removePrefix("/__panda/offline/file/").split('/', limit = 3)
-        if (parts.size != 3 || parts[0] != sessionKey) {
-            writeResponse(output, 401, corsHeaders(), ByteArray(0))
-            return
-        }
-        val file = offlineManager.resolveLocalFile(parts[1], parts[2])
-        if (file == null) {
-            writeResponse(output, 404, corsHeaders(), ByteArray(0))
-            return
-        }
+        if (parts.size != 3 || parts[0] != sessionKey) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+        val file = offlineManager.resolveLocalFile(parts[1], parts[2]) ?: run { writeResponse(output, 404, corsHeaders(), ByteArray(0)); return }
         val total = file.length()
         val range = offlineManager.parseRange(req.headers["range"], total)
         val status = if (range != null) 206 else 200
@@ -1047,31 +890,17 @@ class LocalProxyServer(
         try {
             writeResponseHeaders(output, status, headers, length)
             if (req.method != "HEAD") offlineManager.copyFileRange(file, range, output)
-        } catch (_: Exception) {
-            // Player sought or closed socket.
-        }
+        } catch (_: Exception) { }
     }
 
     private fun handleStatic(req: HttpReq, output: OutputStream) {
         val rawPath = urlDecode(if (req.path == "/" || req.path.isEmpty()) "/index.html" else req.path)
-        if (rawPath.contains("..") || rawPath.contains('\\')) {
-            writeResponse(output, 403, mapOf("Content-Type" to "text/plain"), "Forbidden".toByteArray())
-            return
-        }
+        if (rawPath.contains("..") || rawPath.contains('\\')) { writeResponse(output, 403, mapOf("Content-Type" to "text/plain"), "Forbidden".toByteArray()); return }
         val clean = rawPath.removePrefix("/")
-        val bytes = staticAssetProvider(clean)
-        if (bytes == null) {
-            writeResponse(output, 404, mapOf("Content-Type" to "text/plain"), "Not Found".toByteArray())
-            return
-        }
+        val bytes = staticAssetProvider(clean) ?: run { writeResponse(output, 404, mapOf("Content-Type" to "text/plain"), "Not Found".toByteArray()); return }
         val ext = clean.substringAfterLast('.', "").lowercase(Locale.US)
         val cache = if (clean.startsWith("assets/")) "public, max-age=31536000, immutable" else "no-cache"
-        writeResponse(
-            output,
-            200,
-            mapOf("Content-Type" to mimeType(ext), "Cache-Control" to cache),
-            if (req.method == "HEAD") ByteArray(0) else bytes,
-        )
+        writeResponse(output, 200, mapOf("Content-Type" to mimeType(ext), "Cache-Control" to cache), if (req.method == "HEAD") ByteArray(0) else bytes)
     }
 
     private fun corsHeaders(): Map<String, String> = mapOf(
@@ -1085,29 +914,21 @@ class LocalProxyServer(
             writeResponseHeaders(output, status, headers, body.size.toLong())
             if (body.isNotEmpty()) output.write(body)
             output.flush()
-        } catch (_: Exception) {
-            // The requesting page navigated, sought, or switched sources and closed its socket.
-        }
+        } catch (_: Exception) { }
     }
 
     private fun writeResponseHeaders(output: OutputStream, status: Int, headers: Map<String, String>, length: Long) {
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status)).append("\r\n")
-        for ((k, v) in headers) {
-            sb.append(k).append(": ").append(v.replace("\r", "").replace("\n", "")).append("\r\n")
-        }
+        for ((k, v) in headers) sb.append(k).append(": ").append(v.replace("\r", "").replace("\n", "")).append("\r\n")
         if (length >= 0) sb.append("Content-Length: ").append(length).append("\r\n")
         sb.append("Connection: close\r\n\r\n")
         output.write(sb.toString().toByteArray(StandardCharsets.UTF_8))
     }
 
     private fun writeStreamingResponse(
-        output: OutputStream,
-        status: Int,
-        headers: Map<String, String>,
-        contentLength: Long,
-        stream: java.io.InputStream,
-        skip: Long,
+        output: OutputStream, status: Int, headers: Map<String, String>,
+        contentLength: Long, stream: java.io.InputStream, skip: Long,
     ) {
         try {
             writeResponseHeaders(output, status, headers, contentLength)
@@ -1127,14 +948,11 @@ class LocalProxyServer(
                 if (remaining > 0L) remaining -= n
             }
             output.flush()
-        } catch (_: Exception) {
-            // Aborted by the player after a seek or source switch; drop the rest of this transfer.
-        }
+        } catch (_: Exception) { }
     }
 
     companion object {
         private val CLOSED_RANGE = Regex("bytes=(\\d+)-(\\d+)")
-
         private fun boundedRange(header: String?, total: Long): LongRange? {
             val match = CLOSED_RANGE.matchEntire(header ?: return null) ?: return null
             val start = match.groupValues[1].toLongOrNull() ?: return null
@@ -1166,15 +984,12 @@ class LocalProxyServer(
             val host = url.host.trimEnd('.')
             if (url.username.isNotEmpty() || url.password.isNotEmpty() || url.toString().length > 4096 ||
                 LOCAL_SUFFIX.containsMatchIn(host) || ('.' !in host && ':' !in host)) return false
-            if (isIpLiteral(host)) {
-                return isPublicAddress(InetAddress.getByName(host), allowFakeIp = false)
-            }
+            if (isIpLiteral(host)) return isPublicAddress(InetAddress.getByName(host), allowFakeIp = false)
             return true
         }
 
-        internal fun isPublicAddress(address: InetAddress, allowFakeIp: Boolean = false): Boolean {
-            return PublicNetwork.isPublicAddress(address.hostAddress.orEmpty(), allowFakeIp)
-        }
+        internal fun isPublicAddress(address: InetAddress, allowFakeIp: Boolean = false): Boolean =
+            PublicNetwork.isPublicAddress(address.hostAddress.orEmpty(), allowFakeIp)
 
         fun generateSecret(): String {
             val bytes = ByteArray(24)
@@ -1202,32 +1017,19 @@ class LocalProxyServer(
                 }
                 out.toByteArray()
             }
-        } catch (_: Exception) {
-            null
-        }
+        } catch (_: Exception) { null }
 
-        // Keep the CDN's encoded query intact. The local proxy's other parameters stay local.
         internal fun liveReloadUrl(url: HttpUrl, query: Map<String, String>): HttpUrl {
-            fun number(name: String) = query[name]?.takeIf { value ->
-                value.length in 1..20 && value.all { it in '0'..'9' }
-            }?.toULongOrNull()
+            fun number(name: String) = query[name]?.takeIf { v -> v.length in 1..20 && v.all { it in '0'..'9' } }?.toULongOrNull()
             val msn = number("_HLS_msn")
             val skip = query["_HLS_skip"]?.takeIf { it == "YES" || it == "v2" }
             if (msn == null && skip == null) return url
-            val builder = url.newBuilder()
-                .removeAllQueryParameters("_HLS_msn")
-                .removeAllQueryParameters("_HLS_part")
-                .removeAllQueryParameters("_HLS_skip")
-            if (msn != null) {
-                builder.addQueryParameter("_HLS_msn", msn.toString())
-                number("_HLS_part")?.let { builder.addQueryParameter("_HLS_part", it.toString()) }
-            }
+            val builder = url.newBuilder().removeAllQueryParameters("_HLS_msn").removeAllQueryParameters("_HLS_part").removeAllQueryParameters("_HLS_skip")
+            if (msn != null) { builder.addQueryParameter("_HLS_msn", msn.toString()); number("_HLS_part")?.let { builder.addQueryParameter("_HLS_part", it.toString()) } }
             if (skip != null) builder.addQueryParameter("_HLS_skip", skip)
             return builder.build()
         }
 
-        // Live manifests must be refetched on every reload. Only variants and renditions
-        // recurse here. Keys, maps and media use the existing streaming proxy.
         internal fun rewriteLive(body: String, base: HttpUrl, prefix: String): String {
             val text = body.trimStart('\uFEFF', ' ', '\r', '\n')
             if (!text.startsWith("#EXTM3U")) throw IOException("Not HLS")
@@ -1249,8 +1051,7 @@ class LocalProxyServer(
                     !line.startsWith("#EXT") -> ""
                     else -> {
                         if (line.startsWith("#EXT-X-STREAM-INF:")) variant = true
-                        val manifest = line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") ||
-                            line.startsWith("#EXT-X-RENDITION-REPORT:")
+                        val manifest = line.startsWith("#EXT-X-MEDIA:") || line.startsWith("#EXT-X-I-FRAME-STREAM-INF:") || line.startsWith("#EXT-X-RENDITION-REPORT:")
                         uri.replace(line) { "URI=\"" + wrap(it.groupValues[1], manifest) + "\"" }
                     }
                 }
@@ -1274,19 +1075,12 @@ class LocalProxyServer(
                 }
                 buffer = (buffer shl 6) or value
                 bits += 6
-                if (bits >= 8) {
-                    bits -= 8
-                    out.write((buffer shr bits) and 0xFF)
-                }
+                if (bits >= 8) { bits -= 8; out.write((buffer shr bits) and 0xFF) }
             }
             return String(out.toByteArray(), StandardCharsets.UTF_8)
         }
 
-        private fun urlDecode(value: String): String = try {
-            URLDecoder.decode(value, "UTF-8")
-        } catch (_: Exception) {
-            value
-        }
+        private fun urlDecode(value: String): String = try { URLDecoder.decode(value, "UTF-8") } catch (_: Exception) { value }
 
         fun mimeType(ext: String): String = when (ext) {
             "html" -> "text/html; charset=utf-8"
