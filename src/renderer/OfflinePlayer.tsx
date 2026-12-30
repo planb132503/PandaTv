@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { createPortal } from 'react-dom'
 import type Hls from 'hls.js'
 import type { Speed } from '../contract/types'
 import { OSD_MS, PLAYER_IDLE_MS, SEEK_STEP_SECONDS, SPEEDS } from '../contract/constants'
@@ -234,9 +235,11 @@ export function OfflinePlayer({
 
   useEffect(() => {
     mounted.current = true
+    document.documentElement.dataset.offlinePlaying = ''
     wake()
     return () => {
       mounted.current = false
+      delete document.documentElement.dataset.offlinePlaying
       clearTimeout(idleTimer.current)
       clearTimeout(osdTimer.current)
       if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
@@ -483,10 +486,11 @@ export function OfflinePlayer({
     ? <MobilePlayerPicker compact label={extra.pictureSize} value={zoom > MIN_VIDEO_ZOOM ? 'contain' : fitMode} items={PICTURE_ITEMS} onChange={changeFitMode} onOpenChange={wake}>{pictureLabel}</MobilePlayerPicker>
     : null
 
-  return (
+  const host = (document.querySelector('.app') as HTMLElement | null) ?? document.body
+  return createPortal(
     <div
       className="mobile-watch"
-      style={{ position: 'fixed', inset: 0, zIndex: 10010, background: '#000' }}
+      style={{ position: 'fixed', inset: 0, zIndex: 50, background: '#000' }}
       data-fullscreen={dataAttr(fullscreen)}
       data-fullscreen-view={dataAttr(fullscreenView)}
       data-rotate-player={dataAttr(rotatePlayer)}
