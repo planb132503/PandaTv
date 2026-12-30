@@ -2,8 +2,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type Hls from 'hls.js'
 import type { Quality } from '../contract/types'
 import type { Detail } from '../shared/api'
+import { playbackPreferences } from './playback-preferences'
 import { useBackHandler } from './router'
-import { useNotify } from './state'
+import { useNotify, useUser } from './state'
 
 interface OfflineTask {
   taskId: string
@@ -16,6 +17,10 @@ interface OfflineTask {
   localEntry: string
   error: string
   updatedAt: number
+  sourceUrl?: string
+  showId?: string
+  episode?: number
+  episodeKey?: string
 }
 
 interface ProxyConfig {
@@ -66,6 +71,14 @@ function episodeTaskId(showId: string, ep: number): string {
   return `show_${showId}_ep_${ep}`.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.\./g, '_').slice(0, 80)
 }
 
+function parseLegacyTaskId(taskId: string): { showId: string; episode: number } | null {
+  const m = taskId.match(/^show_([^_]+)_ep_(\d+)$/)
+  if (!m) return null
+  const ep = Number(m[2])
+  if (!Number.isFinite(ep) || ep <= 0) return null
+  return { showId: m[1], episode: ep }
+}
+
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 MB'
   const mb = bytes / (1024 * 1024)
@@ -82,13 +95,20 @@ function DownloadGlyph({ size = 16 }: { size?: number }) {
   )
 }
 
+function ReloadGlyph({ size = 15 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+      <path d="M21 3v6h-6" />
+    </svg>
+  )
+}
+
 function ensureStyles() {
   if (document.getElementById('panda-offline-styles')) return
   const style = document.createElement('style')
   style.id = 'panda-offline-styles'
   style.textContent = `
-    .bottom-nav__item { min-width: 0; padding-left: 2px; padding-right: 2px; }
-    .bottom-nav__label { font-size: 10.5px; }
     .po-trigger {
       display: inline-flex; align-items: center; gap: 5px;
       height: 34px; padding: 0 12px; border-radius: 999px;
@@ -138,6 +158,10 @@ function ensureStyles() {
       border: none; border-radius: 8px; padding: 7px 11px;
       font-size: 12px; font-weight: 600; background: #2563eb; color: #fff;
       white-space: nowrap; flex-shrink: 0;
+    }
+    .po-icon-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 32px; height: 30px; padding: 0;
     }
     .po-btn:disabled { opacity: .4; }
     .po-btn.sec { background: rgba(255,255,255,.14); }
@@ -268,6 +292,9 @@ export function OfflineDownloadButton({
         title,
         url: absUrl,
         type,
+        showId: item.id,
+        episode: ep,
+        episodeKey: epKey ?? '',
       })
       if (!res.ok) throw new Error(res.error || '加入下載失敗')
       notify(isMovie ? `已開始下載「${item.title}」` : `已開始下載第 ${ep} 集`)
@@ -347,7 +374,10 @@ export function OfflineDownloadButton({
 }
 
 export function OfflineDownloadsPage() {
+  const { state } = useUser()
+  const notify = useNotify()
   const [tasks, setTasks] = useState<OfflineTask[]>([])
+  const [retrying, setRetrying] = useState<Record<string, boolean>>({})
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [confirmState, setConfirmState] = useState<{ ids: string[]; message: string } | null>(null)
@@ -439,6 +469,60 @@ export function OfflineDownloadsPage() {
     if (!cfg) return
     const url = `${cfg.origin}/__panda/offline/file/${cfg.token}/${encodeURIComponent(task.taskId)}/${encodeURIComponent(task.localEntry)}`
     setPlaying({ task, url })
+  }
+
+  const retryTask = async (task: OfflineTask) => {
+    if (retrying[task.taskId]) return
+    setRetrying(prev => ({ ...prev, [task.taskId]: true }))
+    try {
+      const legacy = parseLegacyTaskId(task.taskId)
+      const showId = task.showId || legacy?.showId || ''
+      const episode = task.episode && task.episode > 0 ? task.episode : (legacy?.episode || 0)
+      const epKey = task.episodeKey || undefined
+
+      let targetUrl = ''
+      let targetType: 'hls' | 'mp4' = task.type
+
+      if (showId && episode > 0) {
+        try {
+          const wanted = playbackPreferences.wantedQuality({ quality: state.settings.quality })
+          const pb = await window.panda.data.playback(showId, episode, wanted, epKey)
+          if (pb?.url) {
+            targetUrl = new URL(pb.url, window.location.origin).toString()
+            targetType = pb.format === 'mp4' ? 'mp4' : 'hls'
+          }
+        } catch {
+          // 若重新解析暫時失敗，改用原本記低嘅網址再試
+        }
+      }
+
+      if (!targetUrl && task.sourceUrl) targetUrl = task.sourceUrl
+      if (!targetUrl) {
+        notify('呢條舊任務未記低影片資料，請返詳情頁重新下載一次')
+        return
+      }
+
+      const res = await offlineApi<{ ok: boolean; error?: string }>('/__panda/offline/start', 'POST', {
+        taskId: task.taskId,
+        title: task.title,
+        url: targetUrl,
+        type: targetType,
+        showId,
+        episode,
+        episodeKey: task.episodeKey ?? '',
+      })
+      if (!res.ok) throw new Error(res.error || '重新下載失敗')
+      notify(`已重新開始下載「${task.title}」`)
+      await loadTasks()
+    } catch (error) {
+      notify(error instanceof Error ? error.message : '重新下載失敗')
+    } finally {
+      setRetrying(prev => {
+        const next = { ...prev }
+        delete next[task.taskId]
+        return next
+      })
+    }
   }
 
   const toggleSelect = (taskId: string) => {
@@ -581,12 +665,24 @@ export function OfflineDownloadsPage() {
                   </div>
                 </div>
                 {!selectMode && (
-                  <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                  <div style={{ display: 'flex', gap: 6, flexShrink: 0, alignItems: 'center' }}>
                     {task.status === 'completed' && (
                       <button type="button" className="po-btn" onClick={() => void openPlay(task)}>播放</button>
                     )}
                     {task.status === 'downloading' && (
                       <button type="button" className="po-btn sec" onClick={() => void offlineApi('/__panda/offline/cancel', 'POST', { taskId: task.taskId }).then(loadTasks)}>取消</button>
+                    )}
+                    {(task.status === 'failed' || task.status === 'cancelled') && (
+                      <button
+                        type="button"
+                        className="po-btn po-icon-btn"
+                        aria-label="重新下載"
+                        title="重新下載"
+                        disabled={Boolean(retrying[task.taskId])}
+                        onClick={() => void retryTask(task)}
+                      >
+                        <ReloadGlyph size={15} />
+                      </button>
                     )}
                     <button type="button" className="po-btn danger" onClick={() => confirmDeleteIds([task.taskId])}>刪除</button>
                   </div>
