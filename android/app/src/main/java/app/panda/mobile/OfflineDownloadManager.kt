@@ -29,8 +29,8 @@ internal class OfflineDownloadManager(
 ) {
     private val indexFile = File(rootDir, "index.json")
     private val indexLock = Any()
-    // 每次只下載 1 集，避免同時開太多連線令片源回傳 HTTP 502 / 限流
-    private val taskExecutor = Executors.newFixedThreadPool(1) { r ->
+    // 每次只下載 2 集，避免同時開太多連線令片源回傳 HTTP 502 / 限流
+    private val taskExecutor = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "panda-offline-task").apply { isDaemon = true }
     }
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -63,6 +63,9 @@ internal class OfflineDownloadManager(
         url: String,
         type: String,
         headers: Map<String, String>,
+        showId: String = "",
+        episode: Int = 0,
+        episodeKey: String = "",
     ): JsonObject {
         val taskId = sanitizeId(rawTaskId)
         if (activeTasks.containsKey(taskId)) {
@@ -89,7 +92,10 @@ internal class OfflineDownloadManager(
                 addProperty("bytes", 0L)
                 addProperty("localEntry", "")
                 addProperty("error", "")
-                addProperty("updatedAt", System.currentTimeMillis())
+                addProperty("sourceUrl", url)
+                addProperty("showId", showId)
+                addProperty("episode", episode)
+                addProperty("episodeKey", episodeKey)
             }
         )
 
@@ -364,7 +370,7 @@ internal class OfflineDownloadManager(
         val doneSegs = AtomicInteger(0)
         val nextIdx = AtomicInteger(0)
         val firstError = AtomicReference<Exception?>(null)
-        val workerCount = minOf(2, totalSegs)
+        val workerCount = minOf(4, totalSegs)
         val segPool = Executors.newFixedThreadPool(workerCount) { r ->
             Thread(r, "panda-offline-seg").apply { isDaemon = true }
         }
