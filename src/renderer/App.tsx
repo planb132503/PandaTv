@@ -233,7 +233,7 @@ function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchO
     </header>
   }
   if (formFactor === 'tablet') {
-    const heading = path.startsWith('/me') ? t.nav.me : path === '/settings' ? t.nav.settings : path.startsWith('/person/') ? extra.personWorks : t.search.label
+    const heading = path.startsWith('/me') ? t.nav.me : path === '/settings' ? t.nav.settings : path === '/downloads' ? '下载' : path.startsWith('/person/') ? extra.personWorks : t.search.label
     return <header className="topbar tablet-topbar" inert={hidden} data-scrolled={dataAttr(scrolled)} data-topbar-hidden={dataAttr(hidden)}>
       <div className="tablet-topbar__row">
         {!isRootTab && <IconButton name="arrow-left" label={t.action.back} onClick={() => back()} />}
@@ -253,16 +253,20 @@ function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchO
 }
 
 function TabletRail({ path }: { path: string }) {
-  const tabs = [
-    { href: '#/', label: t.nav.home, icon: 'home' as const, active: path === '/' },
-    { href: '#/channel/tv', label: extra.navChannels, icon: 'tv' as const, active: path.startsWith('/channel/') },
-    { href: '#/live', label: '直播', icon: 'cast' as const, active: path === '/live' },
-    { href: '#/me', label: t.nav.me, icon: 'user' as const, active: path.startsWith('/me') },
-    { href: '#/settings', label: t.nav.settings, icon: 'settings' as const, active: path === '/settings' },
+  const tabs: Array<{ href: string; label: string; icon: 'home' | 'tv' | 'cast' | 'download' | 'user' | 'settings'; active: boolean }> = [
+    { href: '#/', label: t.nav.home, icon: 'home', active: path === '/' },
+    { href: '#/channel/tv', label: extra.navChannels, icon: 'tv', active: path.startsWith('/channel/') },
+    { href: '#/live', label: '直播', icon: 'cast', active: path === '/live' },
+    ...(window.panda?.app.platform === 'android' ? [{ href: '#/downloads', label: '下载', icon: 'download' as const, active: path === '/downloads' }] : []),
+    { href: '#/me', label: t.nav.me, icon: 'user', active: path.startsWith('/me') },
+    { href: '#/settings', label: t.nav.settings, icon: 'settings', active: path === '/settings' },
   ]
   return <nav className="tablet-rail" aria-label={extra.bottomNav}>
     <a className="tablet-rail__brand" href="#/" aria-label={t.nav.home}><img src={logo} alt="" /></a>
-    {tabs.map(tab => <a className="tablet-rail__item" key={tab.href} href={tab.href} aria-current={tab.active ? 'page' : undefined}><Icon name={tab.icon} /><span>{tab.label}</span></a>)}
+    {tabs.map(tab => <a className="tablet-rail__item" key={tab.href} href={tab.href} aria-current={tab.active ? 'page' : undefined}>
+      {tab.icon === 'download' ? <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 20h14" /></svg> : <Icon name={tab.icon} />}
+      <span>{tab.label}</span>
+    </a>)}
   </nav>
 }
 
