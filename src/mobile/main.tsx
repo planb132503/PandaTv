@@ -1,4 +1,3 @@
-import './offline'
 import './compat'
 import '@fontsource-variable/inter'
 import './styles.css'
