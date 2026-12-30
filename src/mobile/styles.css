@@ -259,3 +259,9 @@
 .tablet-rail__item span {
   font-size: 11px !important;
 }
+/* 離線播片時隱藏側邊欄、頂欄（搜尋格＋下载字樣）及底欄 */
+html[data-offline-playing] .tablet-rail,
+html[data-offline-playing] .topbar,
+html[data-offline-playing] .bottom-nav {
+  display: none !important;
+}
