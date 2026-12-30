@@ -15,6 +15,7 @@ import { isMobilePlatform, useDeviceLayout, type FormFactor } from './device'
 import { subscribeWindowState, useFullscreenLayout } from './fullscreen-layout'
 const Player = lazy(() => import('./Player'))
 const LivePage = lazy(() => import('./LivePage'))
+const OfflineDownloadsPage = lazy(() => import('./OfflineDownloads').then(m => ({ default: m.OfflineDownloadsPage })))
 
 function WindowControls({ state }: { state: WindowState }) {
   const notify = useNotify()
@@ -185,7 +186,7 @@ function isBrowseTab(path: string) {
 }
 
 function isPersonalTab(path: string) {
-  return ['/me', '/me/favorites', '/me/history', '/settings'].includes(path)
+  return ['/me', '/me/favorites', '/me/history', '/downloads', '/settings'].includes(path)
 }
 
 function Topbar({ path, query, routeKey, scrolled, hidden, formFactor, onSearchOpenChange }: { path: string; query: string; routeKey: string; scrolled: boolean; hidden: boolean; formFactor: FormFactor; onSearchOpenChange(open: boolean): void }) {
@@ -266,16 +267,17 @@ function TabletRail({ path }: { path: string }) {
 }
 
 function BottomNav({ path, hidden }: { path: string; hidden: boolean }) {
-  const tabs: Array<{ href: string; label: string; icon: 'home' | 'tv' | 'cast' | 'user' | 'settings'; active: boolean }> = [
+  const tabs: Array<{ href: string; label: string; icon: 'home' | 'tv' | 'cast' | 'download' | 'user' | 'settings'; active: boolean }> = [
     { href: '#/', label: t.nav.home, icon: 'home', active: path === '/' },
     { href: '#/channel/tv', label: extra.navChannels, icon: 'tv', active: path.startsWith('/channel/') },
     { href: '#/live', label: '直播', icon: 'cast', active: path === '/live' },
+    ...(window.panda?.app.platform === 'android' ? [{ href: '#/downloads', label: '下载', icon: 'download' as const, active: path === '/downloads' }] : []),
     { href: '#/me', label: t.nav.me, icon: 'user', active: path.startsWith('/me') },
     { href: '#/settings', label: t.nav.settings, icon: 'settings', active: path === '/settings' },
   ]
   return <nav className="bottom-nav" aria-label={extra.bottomNav} data-search-hidden={dataAttr(hidden)} inert={hidden}>
     {tabs.map(tab => <a className="bottom-nav__item" key={tab.href} href={tab.href} aria-current={tab.active ? 'page' : undefined}>
-      <Icon name={tab.icon} />
+      {tab.icon === 'download' ? <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 3v12" /><path d="m7 10 5 5 5-5" /><path d="M5 20h14" /></svg> : <Icon name={tab.icon} />}
       <span className="bottom-nav__label">{tab.label}</span>
     </a>)}
   </nav>
@@ -513,6 +515,7 @@ function AppContent() {
   else if (/^\/person\/\d+$/.test(route.path)) page = <PersonPage id={route.path.slice(8)} key={route.path} />
   else if (route.path === '/search') page = searchQuery ? <SearchPage key={searchQuery} query={searchQuery} formFactor={formFactor} /> : <SearchHome />
   else if (['/me', '/me/favorites', '/me/history'].includes(route.path)) page = <LibraryPage historyTab={route.path === '/me/history'} phone={isPhone} />
+  else if (route.path === '/downloads') page = <Suspense fallback={<main className="page"><Spinner /></main>}><OfflineDownloadsPage /></Suspense>
   else if (route.path === '/settings') page = <SettingsPage tablet={formFactor === 'tablet'} />
   else page = <main className="page"><EmptyState text={extra.pageNotFound}><a className="btn" href="#/">{t.nav.home}</a></EmptyState></main>
   const fullStage = (Boolean(playing) || mobileWatch || live) && user.ready && !user.error
