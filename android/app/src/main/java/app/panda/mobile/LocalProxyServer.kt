@@ -351,6 +351,18 @@ class LocalProxyServer(
                     if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
                     handleOfflineAction(req, output, remove = true)
                 }
+                req.path == "/__panda/offline/rename" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineRename(req, output)
+                }
+                req.path == "/__panda/offline/config" && req.method == "GET" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    writeJson(output, 200, offlineManager.getConfig())
+                }
+                req.path == "/__panda/offline/config" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineConfig(req, output)
+                }
                 req.path.startsWith("/__panda/offline/file/") && (req.method == "GET" || req.method == "HEAD") -> {
                     handleOfflineFile(req, output)
                 }
@@ -986,7 +998,18 @@ class LocalProxyServer(
         writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
     }
 
-
+    private fun handleOfflineRename(req: HttpReq, output: OutputStream) {
+        val json = try {
+            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
+        } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) })
+            return
+        }
+        val taskId = json.get("taskId")?.asString.orEmpty()
+        val title = json.get("title")?.asString.orEmpty()
+        val ok = if (taskId.isEmpty() || title.isBlank()) false else offlineManager.renameTask(taskId, title)
+        writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
+    }
 
     private fun handleOfflineConfig(req: HttpReq, output: OutputStream) {
         val json = try {
@@ -1000,7 +1023,6 @@ class LocalProxyServer(
         writeJson(output, 200, offlineManager.updateConfig(maxTasks, maxSegments))
     }
 
-    
     private fun handleOfflineFile(req: HttpReq, output: OutputStream) {
         val parts = req.path.removePrefix("/__panda/offline/file/").split('/', limit = 3)
         if (parts.size != 3 || parts[0] != sessionKey) {
@@ -1029,6 +1051,7 @@ class LocalProxyServer(
             // Player sought or closed socket.
         }
     }
+
     private fun handleStatic(req: HttpReq, output: OutputStream) {
         val rawPath = urlDecode(if (req.path == "/" || req.path.isEmpty()) "/index.html" else req.path)
         if (rawPath.contains("..") || rawPath.contains('\\')) {
