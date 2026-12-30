@@ -15,6 +15,9 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -29,8 +32,17 @@ internal class OfflineDownloadManager(
 ) {
     private val indexFile = File(rootDir, "index.json")
     private val indexLock = Any()
-    // 每次只下載 2 集，避免同時開太多連線令片源回傳 HTTP 502 / 限流
-    private val taskExecutor = Executors.newFixedThreadPool(2) { r ->
+    private val configLock = Any()
+    private val configFile = File(rootDir, "config.json")
+    @Volatile private var maxConcurrentTasks = DEFAULT_MAX_TASKS
+    @Volatile private var maxSegmentsPerTask = DEFAULT_MAX_SEGMENTS
+    private val taskExecutor = ThreadPoolExecutor(
+        DEFAULT_MAX_TASKS,
+        DEFAULT_MAX_TASKS,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+    ) { r ->
         Thread(r, "panda-offline-task").apply { isDaemon = true }
     }
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -38,6 +50,7 @@ internal class OfflineDownloadManager(
 
     init {
         if (!rootDir.exists()) rootDir.mkdirs()
+        synchronized(configLock) { loadConfigLocked() }
         synchronized(indexLock) {
             val arr = readIndexLocked()
             var changed = false
@@ -237,6 +250,67 @@ internal class OfflineDownloadManager(
         out.flush()
     }
 
+    fun getConfig(): JsonObject = synchronized(configLock) {
+        JsonObject().apply {
+            addProperty("ok", true)
+            addProperty("maxTasks", maxConcurrentTasks)
+            addProperty("maxSegments", maxSegmentsPerTask)
+        }
+    }
+
+    fun updateConfig(newMaxTasks: Int?, newMaxSegments: Int?): JsonObject = synchronized(configLock) {
+        if (newMaxTasks != null) {
+            maxConcurrentTasks = newMaxTasks.coerceIn(1, MAX_ALLOWED_TASKS)
+            applyTaskPoolSizeLocked(maxConcurrentTasks)
+        }
+        if (newMaxSegments != null) {
+            maxSegmentsPerTask = newMaxSegments.coerceIn(1, MAX_ALLOWED_SEGMENTS)
+        }
+        saveConfigLocked()
+        JsonObject().apply {
+            addProperty("ok", true)
+            addProperty("maxTasks", maxConcurrentTasks)
+            addProperty("maxSegments", maxSegmentsPerTask)
+        }
+    }
+
+    private fun applyTaskPoolSizeLocked(size: Int) {
+        val target = size.coerceIn(1, MAX_ALLOWED_TASKS)
+        if (target >= taskExecutor.maximumPoolSize) {
+            taskExecutor.maximumPoolSize = target
+            taskExecutor.corePoolSize = target
+        } else {
+            taskExecutor.corePoolSize = target
+            taskExecutor.maximumPoolSize = target
+        }
+    }
+
+    private fun loadConfigLocked() {
+        if (!configFile.exists()) return
+        try {
+            val obj = JsonParser.parseString(configFile.readText(Charsets.UTF_8)).asJsonObject
+            val tasks = obj.get("maxTasks")?.asInt?.coerceIn(1, MAX_ALLOWED_TASKS) ?: DEFAULT_MAX_TASKS
+            val segs = obj.get("maxSegments")?.asInt?.coerceIn(1, MAX_ALLOWED_SEGMENTS) ?: DEFAULT_MAX_SEGMENTS
+            maxConcurrentTasks = tasks
+            maxSegmentsPerTask = segs
+            applyTaskPoolSizeLocked(tasks)
+        } catch (_: Exception) {
+            // 讀取失敗就用預設值
+        }
+    }
+
+    private fun saveConfigLocked() {
+        try {
+            val obj = JsonObject().apply {
+                addProperty("maxTasks", maxConcurrentTasks)
+                addProperty("maxSegments", maxSegmentsPerTask)
+            }
+            configFile.writeText(gson.toJson(obj), Charsets.UTF_8)
+        } catch (_: Exception) {
+            // ignore
+        }
+    }
+    
     fun shutdown() {
         cancelFlags.values.forEach { it.set(true) }
         taskExecutor.shutdownNow()
@@ -370,7 +444,7 @@ internal class OfflineDownloadManager(
         val doneSegs = AtomicInteger(0)
         val nextIdx = AtomicInteger(0)
         val firstError = AtomicReference<Exception?>(null)
-        val workerCount = minOf(4, totalSegs)
+        val workerCount = minOf(maxSegmentsPerTask, totalSegs)
         val segPool = Executors.newFixedThreadPool(workerCount) { r ->
             Thread(r, "panda-offline-seg").apply { isDaemon = true }
         }
@@ -670,5 +744,9 @@ internal class OfflineDownloadManager(
         private const val MAX_SEGMENTS = 10_000
         private val BYTE_RANGE_REGEX = Regex("""^(\d+)(?:@(\d+))?$""")
         private val RETRYABLE_HTTP_CODES = setOf(408, 429, 502, 503, 504)
+        private const val DEFAULT_MAX_TASKS = 2
+        private const val DEFAULT_MAX_SEGMENTS = 4
+        private const val MAX_ALLOWED_TASKS = 4
+        private const val MAX_ALLOWED_SEGMENTS = 8
     }
 }
