@@ -19,6 +19,7 @@ import { isMobilePlatform, type FormFactor } from './device'
 import { RouteSettings } from './RouteSettings'
 import { LiveManager } from './LiveManager'
 import { AboutNotices } from './AboutNotices'
+import { OfflineDownloadButton } from './OfflineDownloads'
 
 const WatchPlayer = memo(lazy(() => import('./Player')))
 
@@ -692,7 +693,10 @@ const MobileWatchInfo = memo(function MobileWatchInfo({
         <section className="watch-head">
           <div className="watch-head__row">
             <h1 className="watch-head__title">{item.title}</h1>
-            <FavoriteButton item={item} compact />
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              <OfflineDownloadButton item={item} activeEpisode={activeEpisode} quality={playbackPreferences.wantedQuality({ quality: state.settings.quality })} />
+              <FavoriteButton item={item} compact />
+            </div>
           </div>
           <MetaRow item={item} className="watch-head__meta" region max={4} completion />
           <Synopsis text={item.synopsis ?? ''} mobileItem={item} />
