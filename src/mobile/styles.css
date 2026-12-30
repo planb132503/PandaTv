@@ -216,3 +216,46 @@
   .app[data-mobile][data-form-factor='tablet'] .mobile-watch:not([data-fullscreen-view]) .mobile-watch__player { height: 56.25vw; max-height: 58vh; }
   .app[data-mobile] .mobile-watch__body { flex: 1; }
 }
+
+/* Fix 1: 摺埋底部選單 — 自動排晒同一行（5格或6格都唔會換行） */
+.bottom-nav {
+  display: grid !important;
+  grid-template-columns: none !important;
+  grid-auto-flow: column !important;
+  grid-auto-columns: minmax(0, 1fr) !important;
+  gap: 0 !important;
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+.bottom-nav__item {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  padding-left: 2px !important;
+  padding-right: 2px !important;
+  gap: 2px !important;
+}
+.bottom-nav__item svg {
+  width: 20px !important;
+  height: 20px !important;
+}
+.bottom-nav__label {
+  font-size: 10px !important;
+  white-space: nowrap !important;
+  line-height: 1.2 !important;
+}
+
+/* Fix 2: 打開大畫面左邊選單 — 微微收窄等 6 粒 icon 擺得更靚 */
+.tablet-rail {
+  gap: 4px !important;
+}
+.tablet-rail__item {
+  padding-top: 8px !important;
+  padding-bottom: 8px !important;
+}
+.tablet-rail__item svg {
+  width: 20px !important;
+  height: 20px !important;
+}
+.tablet-rail__item span {
+  font-size: 11px !important;
+}
