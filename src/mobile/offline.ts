@@ -1,4 +1,4 @@
-import Hls from 'hls.js'
+import type Hls from 'hls.js'
 
 interface OfflineTask {
   taskId: string
@@ -285,14 +285,27 @@ function mountUi() {
     const playUrl = `${origin}/__panda/offline/file/${token}/${encodeURIComponent(task.taskId)}/${encodeURIComponent(task.localEntry)}`
     playerTitle.textContent = task.title
     playerOverlay.classList.add('open')
-    if (task.type === 'hls' && Hls.isSupported()) {
-      const hls = new Hls()
-      activeHls = hls
-      hls.loadSource(playUrl)
-      hls.attachMedia(video)
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        video.play().catch(() => {})
-      })
+    if (task.type === 'hls') {
+      import('hls.js')
+        .then(({ default: HlsLib }) => {
+          if (!playerOverlay.classList.contains('open')) return
+          if (HlsLib.isSupported()) {
+            const hls = new HlsLib()
+            activeHls = hls
+            hls.loadSource(playUrl)
+            hls.attachMedia(video)
+            hls.on(HlsLib.Events.MANIFEST_PARSED, () => {
+              video.play().catch(() => {})
+            })
+          } else {
+            video.src = playUrl
+            video.play().catch(() => {})
+          }
+        })
+        .catch(() => {
+          video.src = playUrl
+          video.play().catch(() => {})
+        })
     } else {
       video.src = playUrl
       video.play().catch(() => {})
