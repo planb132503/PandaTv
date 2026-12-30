@@ -69,6 +69,17 @@ class LocalProxyServer(
         }
     }
     private val gson = Gson()
+    private var offlineManagerRef: OfflineDownloadManager? = null
+    private val offlineManager: OfflineDownloadManager
+        get() = synchronized(this) {
+            offlineManagerRef ?: OfflineDownloadManager(
+                rootDir = File(storageRoot, "offline"),
+                httpClient = httpClient,
+                gson = gson,
+                playlistProvider = { id -> synchronized(playlistLock) { playlists[id] } },
+                sessionKey = sessionKey,
+            ).also { offlineManagerRef = it }
+        }
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
@@ -163,6 +174,8 @@ class LocalProxyServer(
     }
 
     fun stop() {
+        offlineManagerRef?.shutdown()
+        offlineManagerRef = null
         historySync?.stop()
         casting?.close()
         tvBox?.close()
@@ -320,6 +333,26 @@ class LocalProxyServer(
                         return
                     }
                     handleUpdateInstall(output)
+                }
+                req.path == "/__panda/offline/list" && req.method == "GET" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    val payload = JsonObject().apply { add("items", offlineManager.listTasks()) }
+                    writeJson(output, 200, payload)
+                }
+                req.path == "/__panda/offline/start" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineStart(req, output)
+                }
+                req.path == "/__panda/offline/cancel" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineAction(req, output, remove = false)
+                }
+                req.path == "/__panda/offline/remove" && req.method == "POST" -> {
+                    if (!isAuthorizedHeader(req)) { writeResponse(output, 401, corsHeaders(), ByteArray(0)); return }
+                    handleOfflineAction(req, output, remove = true)
+                }
+                req.path.startsWith("/__panda/offline/file/") && (req.method == "GET" || req.method == "HEAD") -> {
+                    handleOfflineFile(req, output)
                 }
                 req.method == "GET" || req.method == "HEAD" -> handleStatic(req, output)
                 else -> writeResponse(output, 404, mapOf("Content-Type" to "text/plain"), "Not Found".toByteArray())
@@ -918,6 +951,66 @@ class LocalProxyServer(
         )
     }
 
+    private fun handleOfflineStart(req: HttpReq, output: OutputStream) {
+        val json = try {
+            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
+        } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid JSON") })
+            return
+        }
+        val url = json.get("url")?.asString.orEmpty()
+        if (!isHttpUrl(url)) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false); addProperty("error", "Invalid URL") })
+            return
+        }
+        val taskId = json.get("taskId")?.asString.orEmpty().ifBlank { "task_${System.currentTimeMillis()}" }
+        val title = json.get("title")?.asString.orEmpty()
+        val type = json.get("type")?.asString ?: if (url.contains(".m3u8", ignoreCase = true)) "hls" else "mp4"
+        val headers = LinkedHashMap<String, String>()
+        json.getAsJsonObject("headers")?.entrySet()?.forEach { (k, v) ->
+            if (v.isJsonPrimitive && v.asJsonPrimitive.isString) headers[k] = v.asString
+        }
+        writeJson(output, 200, offlineManager.startDownload(taskId, title, url, type, headers))
+    }
+
+    private fun handleOfflineAction(req: HttpReq, output: OutputStream, remove: Boolean) {
+        val taskId = try {
+            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject.get("taskId")?.asString.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        val ok = if (taskId.isEmpty()) false else if (remove) offlineManager.removeDownload(taskId) else offlineManager.cancelDownload(taskId)
+        writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
+    }
+
+    private fun handleOfflineFile(req: HttpReq, output: OutputStream) {
+        val parts = req.path.removePrefix("/__panda/offline/file/").split('/', limit = 3)
+        if (parts.size != 3 || parts[0] != sessionKey) {
+            writeResponse(output, 401, corsHeaders(), ByteArray(0))
+            return
+        }
+        val file = offlineManager.resolveLocalFile(parts[1], parts[2])
+        if (file == null) {
+            writeResponse(output, 404, corsHeaders(), ByteArray(0))
+            return
+        }
+        val total = file.length()
+        val range = offlineManager.parseRange(req.headers["range"], total)
+        val status = if (range != null) 206 else 200
+        val length = range?.let { it.last - it.first + 1 } ?: total
+        val headers = LinkedHashMap<String, String>(corsHeaders()).apply {
+            put("Content-Type", offlineManager.guessMimeType(file.name))
+            put("Accept-Ranges", "bytes")
+            put("Cache-Control", "no-store")
+            if (range != null) put("Content-Range", "bytes ${range.first}-${range.last}/$total")
+        }
+        try {
+            writeResponseHeaders(output, status, headers, length)
+            if (req.method != "HEAD") offlineManager.copyFileRange(file, range, output)
+        } catch (_: Exception) {
+            // Player sought or closed socket.
+        }
+    }
     private fun handleStatic(req: HttpReq, output: OutputStream) {
         val rawPath = urlDecode(if (req.path == "/" || req.path.isEmpty()) "/index.html" else req.path)
         if (rawPath.contains("..") || rawPath.contains('\\')) {
