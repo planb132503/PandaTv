@@ -970,7 +970,10 @@ class LocalProxyServer(
         json.getAsJsonObject("headers")?.entrySet()?.forEach { (k, v) ->
             if (v.isJsonPrimitive && v.asJsonPrimitive.isString) headers[k] = v.asString
         }
-        writeJson(output, 200, offlineManager.startDownload(taskId, title, url, type, headers))
+        val showId = json.get("showId")?.asString.orEmpty()
+        val episode = try { json.get("episode")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0 } catch (_: Exception) { 0 }
+        val episodeKey = json.get("episodeKey")?.asString.orEmpty()
+        writeJson(output, 200, offlineManager.startDownload(taskId, title, url, type, headers, showId, episode, episodeKey))
     }
 
     private fun handleOfflineAction(req: HttpReq, output: OutputStream, remove: Boolean) {
