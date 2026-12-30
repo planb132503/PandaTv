@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type Hls from 'hls.js'
 import type { Quality } from '../contract/types'
 import type { Detail } from '../shared/api'
+import { OfflinePlayer } from './OfflinePlayer'
 import { playbackPreferences } from './playback-preferences'
 import { useBackHandler } from './router'
 import { useNotify, useUser } from './state'
@@ -58,7 +58,9 @@ async function offlineApi<T>(path: string, method: 'GET' | 'POST' = 'GET', body?
 async function fetchOfflineList(): Promise<OfflineTask[]> {
   try {
     const data = await offlineApi<{ items?: OfflineTask[] }>('/__panda/offline/list')
-    return [...(data.items || [])].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    return [...(data.items || [])].sort(
+      (a, b) => (a.title || '').localeCompare(b.title || '', 'zh', { numeric: true, sensitivity: 'base' }) || a.taskId.localeCompare(b.taskId),
+    )
   } catch { return [] }
 }
 
@@ -229,9 +231,6 @@ function ensureStyles() {
     .po-menu-btn{width:100%;text-align:left;border:none;border-radius:10px;padding:12px 14px;background:rgba(255,255,255,.07);color:#f8fafc;font-size:14px;font-weight:600}
     .po-menu-btn.danger{color:#f87171}
     .po-input{padding:9px 10px;border-radius:8px;border:1px solid rgba(255,255,255,.22);background:#0f172a;color:#fff;font-size:14px}
-    .po-player{position:fixed;inset:0;z-index:10010;background:#000;display:flex;flex-direction:column}
-    .po-player-bar{padding:calc(10px + var(--android-sat,0px)) 14px 10px;display:flex;align-items:center;justify-content:space-between;gap:10px;color:#fff;background:rgba(0,0,0,.78)}
-    .po-video{width:100%;flex:1;background:#000}
   `
   document.head.appendChild(s)
 }
@@ -363,10 +362,6 @@ export function OfflineDownloadsPage() {
   const holdTimerRef = useRef<number | null>(null)
   const holdFiredRef = useRef(false)
   const startPosRef = useRef({ x: 0, y: 0 })
-  const videoRef = useRef<HTMLVideoElement | null>(null)
-  const hlsRef = useRef<Hls | null>(null)
-  const lastSavedRef = useRef(0)
-  const playingTaskRef = useRef<OfflineTask | null>(null)
 
   useEffect(() => {
     ensureStyles()
@@ -421,57 +416,10 @@ export function OfflineDownloadsPage() {
     void offlineApi('/__panda/offline/progress', 'POST', { taskId, position, duration: Number.isFinite(duration) && duration > 0 ? duration : 0 }).catch(() => {})
   }, [])
 
-  const stopPlayer = useCallback(() => {
-    const v = videoRef.current
-    const cur = playingTaskRef.current
-    if (v && cur) saveProgress(cur.taskId, v.currentTime, v.duration)
-    playingTaskRef.current = null
-    if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null }
-    if (v) { v.pause(); v.removeAttribute('src'); v.load() }
-    setPlaying(null)
-    void loadTasks()
-  }, [saveProgress, loadTasks])
-
-  useEffect(() => {
-    if (!playing || !videoRef.current) return
-    const v = videoRef.current
-    const task = playing.task
-    playingTaskRef.current = task
-    lastSavedRef.current = 0
-    const onLoaded = () => {
-      const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (task.duration ?? 0)
-      const pos = task.position ?? 0
-      if (pos > 5 && (dur <= 0 || pos < dur - 5)) { try { v.currentTime = pos } catch { /* ignore */ } }
-      if (dur > 0) saveProgress(task.taskId, v.currentTime, dur)
-    }
-    const onTime = () => { const now = Date.now(); if (now - lastSavedRef.current < 3000) return; lastSavedRef.current = now; saveProgress(task.taskId, v.currentTime, v.duration) }
-    const onPause = () => saveProgress(task.taskId, v.currentTime, v.duration)
-    const onEnded = () => { const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : (task.duration ?? 0); if (dur > 0) saveProgress(task.taskId, dur, dur) }
-    v.addEventListener('loadedmetadata', onLoaded); v.addEventListener('timeupdate', onTime); v.addEventListener('pause', onPause); v.addEventListener('ended', onEnded)
-    let cancelled = false
-    if (task.type === 'hls') {
-      void import('hls.js').then(({ default: HlsLib }) => {
-        if (cancelled || !videoRef.current) return
-        if (HlsLib.isSupported()) {
-          const hls = new HlsLib()
-          hlsRef.current = hls
-          hls.loadSource(playing.url); hls.attachMedia(v)
-          hls.on(HlsLib.Events.MANIFEST_PARSED, () => { void v.play().catch(() => {}) })
-        } else { v.src = playing.url; void v.play().catch(() => {}) }
-      }).catch(() => { v.src = playing.url; void v.play().catch(() => {}) })
-    } else { v.src = playing.url; void v.play().catch(() => {}) }
-    return () => {
-      cancelled = true
-      v.removeEventListener('loadedmetadata', onLoaded); v.removeEventListener('timeupdate', onTime); v.removeEventListener('pause', onPause); v.removeEventListener('ended', onEnded)
-      if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null }
-    }
-  }, [playing, saveProgress])
-
   const exitSelect = useCallback(() => { setSelectMode(false); setSelectedIds([]) }, [])
   useBackHandler(Boolean(menuTask), () => setMenuTask(null))
   useBackHandler(Boolean(confirmState), () => setConfirmState(null))
   useBackHandler(Boolean(renameState), () => setRenameState(null))
-  useBackHandler(Boolean(playing), stopPlayer)
   useBackHandler(selectMode && !confirmState && !renameState && !menuTask && !playing, exitSelect)
 
   const openPlay = async (task: OfflineTask) => {
@@ -716,13 +664,17 @@ export function OfflineDownloadsPage() {
         </div>
       </div>}
 
-      {playing && <div className="po-player">
-        <div className="po-player-bar">
-          <div style={{ fontSize: 14, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{playing.task.title}</div>
-          <button type="button" className="po-btn sec" onClick={stopPlayer}>返回</button>
-        </div>
-        <video ref={videoRef} className="po-video" controls playsInline />
-      </div>}
+      {playing && (
+        <OfflinePlayer
+          title={playing.task.title}
+          url={playing.url}
+          type={playing.task.type}
+          initialPosition={playing.task.position ?? 0}
+          initialDuration={playing.task.duration ?? 0}
+          onSaveProgress={(pos, dur) => saveProgress(playing.task.taskId, pos, dur)}
+          onClose={() => { setPlaying(null); void loadTasks() }}
+        />
+      )}
     </main>
   )
 }
