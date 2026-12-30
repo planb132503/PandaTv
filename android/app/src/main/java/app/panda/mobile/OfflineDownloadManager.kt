@@ -29,7 +29,8 @@ internal class OfflineDownloadManager(
 ) {
     private val indexFile = File(rootDir, "index.json")
     private val indexLock = Any()
-    private val taskExecutor = Executors.newFixedThreadPool(2) { r ->
+    // 每次只下載 1 集，避免同時開太多連線令片源回傳 HTTP 502 / 限流
+    private val taskExecutor = Executors.newFixedThreadPool(1) { r ->
         Thread(r, "panda-offline-task").apply { isDaemon = true }
     }
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
@@ -99,7 +100,7 @@ internal class OfflineDownloadManager(
                 if (!taskDir.mkdirs()) throw IOException("無法建立離線資料夾")
 
                 val localEntry = if (normalizedType == "mp4") {
-                    val bytes = downloadWithRetry(url, File(taskDir, "video.mp4"), headers, cancelFlag)
+                    val bytes = downloadWithRetry(url, File(taskDir, "video.mp4"), headers, cancelFlag, null, "影片")
                     updateTask(taskId, "completed", 1, 1, bytes, "video.mp4", "")
                     "video.mp4"
                 } else {
@@ -148,6 +149,24 @@ internal class OfflineDownloadManager(
             writeIndexLocked(next)
         }
         return true
+    }
+
+    fun renameTask(rawTaskId: String, newTitle: String): Boolean {
+        val taskId = sanitizeId(rawTaskId)
+        val cleanTitle = newTitle.trim().take(120)
+        if (cleanTitle.isEmpty()) return false
+        synchronized(indexLock) {
+            val arr = readIndexLocked()
+            for (i in 0 until arr.size()) {
+                val obj = arr[i].asJsonObject
+                if (obj.get("taskId")?.asString == taskId) {
+                    obj.addProperty("title", cleanTitle)
+                    writeIndexLocked(arr)
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fun resolveLocalFile(rawTaskId: String, rawFileName: String): File? {
@@ -217,7 +236,16 @@ internal class OfflineDownloadManager(
         taskExecutor.shutdownNow()
     }
 
-    private data class UrlJob(val url: String, val localName: String)
+    private data class ByteRange(val offset: Long, val length: Long)
+    private data class UrlJob(val url: String, val localName: String, val range: ByteRange? = null)
+
+    private fun parseByteRangeSpec(raw: String): Pair<Long, Long?>? {
+        val match = BYTE_RANGE_REGEX.matchEntire(raw.trim()) ?: return null
+        val len = match.groupValues[1].toLongOrNull() ?: return null
+        if (len <= 0L) return null
+        val off = match.groupValues[2].takeIf { it.isNotEmpty() }?.toLongOrNull()
+        return len to off
+    }
 
     private fun extractLocalPlaylistId(url: String): String? {
         val parsed = url.toHttpUrlOrNull() ?: return null
@@ -237,28 +265,43 @@ internal class OfflineDownloadManager(
         cancelFlag: AtomicBoolean,
     ): String {
         val (playlistUrl, text) = resolveMediaPlaylist(entryUrl, playlistSnapshot, headers, cancelFlag)
-        if (text.contains("#EXT-X-BYTERANGE")) {
-            throw IOException("暫不支援 BYTERANGE 格式的 HLS 影片")
-        }
-        val baseHttpUrl = playlistUrl.toHttpUrlOrNull() ?: throw IOException("播放清單網址無效")
+        val baseHttpUrl = playlistUrl.toHttpUrlOrNull() ?: throw IOException("清單錯誤：播放清單網址無效")
 
         val uriPattern = Regex("""URI="([^"]+)"""")
+        val mapRangePattern = Regex("""BYTERANGE="([^"]+)"""")
+        val stripMapRangeTrailing = Regex("""\s*,\s*BYTERANGE="[^"]+"""")
+        val stripMapRangeLeading = Regex("""BYTERANGE="[^"]+"\s*,\s*""")
+
+        val hasMap = text.contains("#EXT-X-MAP:")
+        val segExt = if (hasMap) "m4s" else "ts"
+
         val assetMap = LinkedHashMap<String, String>()
         val keyJobs = mutableListOf<UrlJob>()
         val segJobs = mutableListOf<UrlJob>()
         val rewritten = mutableListOf<String>()
 
+        var pendingByteRange: Pair<Long, Long?>? = null
+        val lastEndByUrl = HashMap<String, Long>()
+
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
-            if (line.startsWith("#EXT-X-KEY:") || line.startsWith("#EXT-X-MAP:")) {
-                val isMap = line.startsWith("#EXT-X-MAP:")
+
+            if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                val spec = line.removePrefix("#EXT-X-BYTERANGE:")
+                pendingByteRange = parseByteRangeSpec(spec)
+                    ?: throw IOException("清單錯誤：無法解析 BYTERANGE（$spec）")
+                continue
+            }
+
+            if (line.startsWith("#EXT-X-KEY:")) {
                 val replaced = uriPattern.replace(line) { m ->
                     val absUrl = baseHttpUrl.resolve(m.groupValues[1])?.toString()
-                        ?: throw IOException("清單內的金鑰／初始化網址無效")
-                    val localName = assetMap.getOrPut(absUrl) {
-                        val name = "${if (isMap) "init" else "key"}_${keyJobs.size}.${if (isMap) "mp4" else "bin"}"
-                        keyJobs.add(UrlJob(absUrl, name))
+                        ?: throw IOException("清單錯誤：金鑰網址無效")
+                    val cacheKey = "KEY:$absUrl"
+                    val localName = assetMap.getOrPut(cacheKey) {
+                        val name = "key_${keyJobs.size}.bin"
+                        keyJobs.add(UrlJob(absUrl, name, null))
                         name
                     }
                     """URI="$localName""""
@@ -266,42 +309,82 @@ internal class OfflineDownloadManager(
                 rewritten.add(replaced)
                 continue
             }
+
+            if (line.startsWith("#EXT-X-MAP:")) {
+                val mapRange = mapRangePattern.find(line)?.groupValues?.get(1)?.let { spec ->
+                    val parsed = parseByteRangeSpec(spec)
+                        ?: throw IOException("清單錯誤：無法解析 MAP BYTERANGE（$spec）")
+                    ByteRange(offset = parsed.second ?: 0L, length = parsed.first)
+                }
+                val replaced = uriPattern.replace(line) { m ->
+                    val absUrl = baseHttpUrl.resolve(m.groupValues[1])?.toString()
+                        ?: throw IOException("清單錯誤：初始化片段網址無效")
+                    val cacheKey = "MAP:$absUrl@${mapRange?.offset ?: -1}@${mapRange?.length ?: -1}"
+                    val localName = assetMap.getOrPut(cacheKey) {
+                        val name = "init_${keyJobs.size}.mp4"
+                        keyJobs.add(UrlJob(absUrl, name, mapRange))
+                        name
+                    }
+                    """URI="$localName""""
+                }
+                    .replace(stripMapRangeTrailing, "")
+                    .replace(stripMapRangeLeading, "")
+                rewritten.add(replaced)
+                continue
+            }
+
             if (line.startsWith("#")) {
                 if (line.startsWith("#EXT")) rewritten.add(line)
                 continue
             }
-            val absUrl = baseHttpUrl.resolve(line)?.toString() ?: throw IOException("分片網址無效")
-            val localName = "seg_${String.format(Locale.US, "%05d", segJobs.size)}.ts"
-            segJobs.add(UrlJob(absUrl, localName))
+
+            val absUrl = baseHttpUrl.resolve(line)?.toString() ?: throw IOException("清單錯誤：分片網址無效")
+            val segRange = pendingByteRange?.let { (len, explicitOffset) ->
+                val offset = explicitOffset ?: (lastEndByUrl[absUrl] ?: 0L)
+                lastEndByUrl[absUrl] = offset + len
+                ByteRange(offset = offset, length = len)
+            }
+            pendingByteRange = null
+
+            val localName = "seg_${String.format(Locale.US, "%05d", segJobs.size)}.$segExt"
+            segJobs.add(UrlJob(absUrl, localName, segRange))
             rewritten.add(localName)
         }
 
-        if (segJobs.isEmpty()) throw IOException("播放清單內沒有可下載的分片")
-        if (segJobs.size > MAX_SEGMENTS) throw IOException("分片數量過多（疑似直播串流，不支援離線下載）")
+        if (segJobs.isEmpty()) throw IOException("清單錯誤：播放清單內沒有可下載的分片")
+        if (segJobs.size > MAX_SEGMENTS) throw IOException("清單錯誤：分片過多（疑似直播串流）")
 
         val totalBytes = AtomicLong(0L)
         for (job in keyJobs) {
             throwIfCancelled(cancelFlag)
-            totalBytes.addAndGet(downloadWithRetry(job.url, File(taskDir, job.localName), headers, cancelFlag))
+            totalBytes.addAndGet(downloadWithRetry(job.url, File(taskDir, job.localName), headers, cancelFlag, job.range, "金鑰/初始化"))
         }
 
         val totalSegs = segJobs.size
         val doneSegs = AtomicInteger(0)
         val nextIdx = AtomicInteger(0)
         val firstError = AtomicReference<Exception?>(null)
-        val segPool = Executors.newFixedThreadPool(minOf(4, totalSegs)) { r ->
+        val workerCount = minOf(2, totalSegs)
+        val segPool = Executors.newFixedThreadPool(workerCount) { r ->
             Thread(r, "panda-offline-seg").apply { isDaemon = true }
         }
 
         try {
-            val workers = (0 until minOf(4, totalSegs)).map {
+            val workers = (0 until workerCount).map {
                 segPool.submit {
                     try {
                         while (!cancelFlag.get() && firstError.get() == null) {
                             val idx = nextIdx.getAndIncrement()
                             if (idx >= totalSegs) break
                             val job = segJobs[idx]
-                            val bytes = downloadWithRetry(job.url, File(taskDir, job.localName), headers, cancelFlag)
+                            val bytes = downloadWithRetry(
+                                job.url,
+                                File(taskDir, job.localName),
+                                headers,
+                                cancelFlag,
+                                job.range,
+                                "分片 ${idx + 1}/$totalSegs",
+                            )
                             val totalSoFar = totalBytes.addAndGet(bytes)
                             val doneNow = doneSegs.incrementAndGet()
                             if (doneNow == totalSegs || doneNow % 5 == 0) {
@@ -343,11 +426,11 @@ internal class OfflineDownloadManager(
                 pendingBody = null
                 currentUrl to snap
             } else {
-                fetchText(currentUrl, headers)
+                fetchTextWithRetry(currentUrl, headers, cancelFlag)
             }
             if (!body.contains("#EXT-X-STREAM-INF")) return finalUrl to body
 
-            val base = finalUrl.toHttpUrlOrNull() ?: throw IOException("無效的主播放清單網址")
+            val base = finalUrl.toHttpUrlOrNull() ?: throw IOException("清單錯誤：主播放清單網址無效")
             val lines = body.lineSequence().map { it.trim() }.toList()
             val bwRegex = Regex("""BANDWIDTH=(\d+)""")
             var bestBw = -1L
@@ -366,23 +449,48 @@ internal class OfflineDownloadManager(
                     break
                 }
             }
-            currentUrl = bestUrl ?: throw IOException("主播放清單內沒有可用畫質")
+            currentUrl = bestUrl ?: throw IOException("清單錯誤：主播放清單沒有可用畫質")
         }
-        throw IOException("HLS 播放清單跳轉層數過多")
+        throw IOException("清單錯誤：播放清單跳轉層數過多")
     }
 
-    private fun buildRequest(url: String, headers: Map<String, String>): Request {
+    private fun buildRequest(url: String, headers: Map<String, String>, range: ByteRange? = null): Request {
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> if (v.isNotEmpty()) builder.header(k, v) }
+        if (range != null) {
+            val end = range.offset + range.length - 1
+            builder.header("Range", "bytes=${range.offset}-$end")
+            builder.header("Accept-Encoding", "identity")
+        }
         return builder.build()
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>): Pair<String, String> {
-        httpClient.newCall(buildRequest(url, headers)).execute().use { resp ->
-            if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-            val text = resp.body?.string() ?: throw IOException("空白播放清單")
-            return resp.request.url.toString() to text
+    private fun fetchTextWithRetry(
+        url: String,
+        headers: Map<String, String>,
+        cancelFlag: AtomicBoolean,
+    ): Pair<String, String> {
+        var lastError: Exception? = null
+        repeat(5) { attempt ->
+            throwIfCancelled(cancelFlag)
+            try {
+                httpClient.newCall(buildRequest(url, headers)).execute().use { resp ->
+                    if (!resp.isSuccessful) throw HttpStatusException(resp.code, "清單錯誤：HTTP ${resp.code}")
+                    val text = resp.body?.string() ?: throw IOException("清單錯誤：空白播放清單")
+                    return resp.request.url.toString() to text
+                }
+            } catch (e: CancelledException) {
+                throw e
+            } catch (e: HttpStatusException) {
+                lastError = e
+                if (e.code !in RETRYABLE_HTTP_CODES || attempt >= 4) throw e
+            } catch (e: Exception) {
+                lastError = IOException("清單錯誤：${e.message ?: "連線失敗"}")
+                if (attempt >= 4) throw lastError!!
+            }
+            sleepBackoff(attempt)
         }
+        throw lastError ?: IOException("清單錯誤：下載失敗")
     }
 
     private fun downloadWithRetry(
@@ -390,26 +498,34 @@ internal class OfflineDownloadManager(
         dest: File,
         headers: Map<String, String>,
         cancelFlag: AtomicBoolean,
+        range: ByteRange?,
+        label: String,
     ): Long {
         var lastError: Exception? = null
-        repeat(3) { attempt ->
+        repeat(5) { attempt ->
             throwIfCancelled(cancelFlag)
             try {
-                return downloadFileAtomic(url, dest, headers, cancelFlag)
+                return downloadFileAtomic(url, dest, headers, cancelFlag, range, label)
             } catch (e: CancelledException) {
                 throw e
-            } catch (e: Exception) {
+            } catch (e: HttpStatusException) {
                 lastError = e
-                if (attempt < 2) {
-                    try {
-                        Thread.sleep(600L * (attempt + 1))
-                    } catch (_: InterruptedException) {
-                        throw CancelledException()
-                    }
-                }
+                if (e.code !in RETRYABLE_HTTP_CODES || attempt >= 4) throw e
+            } catch (e: Exception) {
+                lastError = IOException("$label：${e.message ?: "下載失敗"}")
+                if (attempt >= 4) throw lastError!!
             }
+            sleepBackoff(attempt)
         }
-        throw lastError ?: IOException("下載失敗")
+        throw lastError ?: IOException("$label：下載失敗")
+    }
+
+    private fun sleepBackoff(attempt: Int) {
+        try {
+            Thread.sleep(800L * (attempt + 1))
+        } catch (_: InterruptedException) {
+            throw CancelledException()
+        }
     }
 
     private fun downloadFileAtomic(
@@ -417,27 +533,46 @@ internal class OfflineDownloadManager(
         dest: File,
         headers: Map<String, String>,
         cancelFlag: AtomicBoolean,
+        range: ByteRange?,
+        label: String,
     ): Long {
         val tmp = File(dest.parentFile, "${dest.name}.part")
         var total = 0L
         try {
-            httpClient.newCall(buildRequest(url, headers)).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
-                val body = resp.body ?: throw IOException("空白回應內容")
+            httpClient.newCall(buildRequest(url, headers, range)).execute().use { resp ->
+                if (!resp.isSuccessful) throw HttpStatusException(resp.code, "$label：HTTP ${resp.code}")
+                val body = resp.body ?: throw IOException("$label：空白回應內容")
                 body.byteStream().use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(16 * 1024)
-                        while (true) {
+                    val buf = ByteArray(16 * 1024)
+                    val sliceLimit = if (range != null && resp.code == 200) {
+                        var skipLeft = range.offset
+                        while (skipLeft > 0L) {
                             throwIfCancelled(cancelFlag)
-                            val n = input.read(buf)
+                            val n = input.read(buf, 0, minOf(buf.size.toLong(), skipLeft).toInt())
+                            if (n <= 0) throw IOException("$label：偏移量超出檔案範圍")
+                            skipLeft -= n
+                        }
+                        range.length
+                    } else {
+                        Long.MAX_VALUE
+                    }
+
+                    FileOutputStream(tmp).use { output ->
+                        var remaining = sliceLimit
+                        while (remaining > 0L) {
+                            throwIfCancelled(cancelFlag)
+                            val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                            val n = input.read(buf, 0, toRead)
                             if (n <= 0) break
                             output.write(buf, 0, n)
                             total += n
+                            if (remaining != Long.MAX_VALUE) remaining -= n
                         }
                         output.flush()
                     }
                 }
             }
+            if (total == 0L) throw IOException("$label：內容為空")
             if (dest.exists()) dest.delete()
             if (!tmp.renameTo(dest)) {
                 tmp.copyTo(dest, overwrite = true)
@@ -523,8 +658,11 @@ internal class OfflineDownloadManager(
     }
 
     private class CancelledException : RuntimeException()
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
 
     companion object {
         private const val MAX_SEGMENTS = 10_000
+        private val BYTE_RANGE_REGEX = Regex("""^(\d+)(?:@(\d+))?$""")
+        private val RETRYABLE_HTTP_CODES = setOf(408, 429, 502, 503, 504)
     }
 }
