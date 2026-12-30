@@ -986,6 +986,21 @@ class LocalProxyServer(
         writeJson(output, 200, JsonObject().apply { addProperty("ok", ok) })
     }
 
+
+
+    private fun handleOfflineConfig(req: HttpReq, output: OutputStream) {
+        val json = try {
+            JsonParser.parseString(String(req.body, StandardCharsets.UTF_8)).asJsonObject
+        } catch (_: Exception) {
+            writeJson(output, 400, JsonObject().apply { addProperty("ok", false) })
+            return
+        }
+        val maxTasks = try { json.get("maxTasks")?.takeIf { it.isJsonPrimitive }?.asInt } catch (_: Exception) { null }
+        val maxSegments = try { json.get("maxSegments")?.takeIf { it.isJsonPrimitive }?.asInt } catch (_: Exception) { null }
+        writeJson(output, 200, offlineManager.updateConfig(maxTasks, maxSegments))
+    }
+
+    
     private fun handleOfflineFile(req: HttpReq, output: OutputStream) {
         val parts = req.path.removePrefix("/__panda/offline/file/").split('/', limit = 3)
         if (parts.size != 3 || parts[0] != sessionKey) {
