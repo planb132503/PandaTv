@@ -214,6 +214,21 @@ function ensureStyles() {
       gap: 10px; color: #fff; background: rgba(0,0,0,.78);
     }
     .po-video { width: 100%; flex: 1; background: #000; }
+    .po-cfg {
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.1);
+      border-radius: 12px; padding: 12px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .po-cfg-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; }
+    .po-chips { display: flex; gap: 6px; flex-wrap: wrap; }
+    .po-chip {
+      min-width: 34px; height: 30px; padding: 0 9px;
+      border-radius: 8px; border: 1px solid rgba(255,255,255,.18);
+      background: rgba(255,255,255,.06); color: #e2e8f0;
+      font-size: 12px; font-weight: 600;
+    }
+    .po-chip.on { background: #2563eb; border-color: #3b82f6; color: #fff; }
   `
   document.head.appendChild(style)
 }
@@ -378,6 +393,8 @@ export function OfflineDownloadsPage() {
   const notify = useNotify()
   const [tasks, setTasks] = useState<OfflineTask[]>([])
   const [retrying, setRetrying] = useState<Record<string, boolean>>({})
+  const [showSettings, setShowSettings] = useState(false)
+  const [dlConfig, setDlConfig] = useState({ maxTasks: 2, maxSegments: 4 })
   const [selectMode, setSelectMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [confirmState, setConfirmState] = useState<{ ids: string[]; message: string } | null>(null)
@@ -390,7 +407,16 @@ export function OfflineDownloadsPage() {
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<Hls | null>(null)
 
-  useEffect(() => { ensureStyles() }, [])
+  useEffect(() => {
+    ensureStyles()
+    void offlineApi<{ maxTasks?: number; maxSegments?: number }>('/__panda/offline/config')
+      .then(res => {
+        if (typeof res.maxTasks === 'number' && typeof res.maxSegments === 'number') {
+          setDlConfig({ maxTasks: res.maxTasks, maxSegments: res.maxSegments })
+        }
+      })
+      .catch(() => {})
+  }, [])
 
   const loadTasks = useCallback(async () => {
     const items = await fetchOfflineList()
@@ -565,15 +591,54 @@ export function OfflineDownloadsPage() {
     exitSelect()
     await loadTasks()
   }
-
+const saveConfig = async (patch: { maxTasks?: number; maxSegments?: number }) => {
+    try {
+      const res = await offlineApi<{ ok?: boolean; maxTasks?: number; maxSegments?: number }>('/__panda/offline/config', 'POST', patch)
+      if (typeof res.maxTasks === 'number' && typeof res.maxSegments === 'number') {
+        setDlConfig({ maxTasks: res.maxTasks, maxSegments: res.maxSegments })
+        notify(`已儲存：同時 ${res.maxTasks} 集 × 每集 ${res.maxSegments} 線`)
+      }
+    } catch {
+      notify('儲存設定失敗')
+    }
+}
   const allSelected = tasks.length > 0 && selectedIds.length === tasks.length
 
   return (
     <main className="page po-page">
-      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between' }}>
-        <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>下载</h1>
-        <span style={{ fontSize: 12, color: '#94a3b8' }}>共 {tasks.length} 條</span>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+          <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>下载</h1>
+          <span style={{ fontSize: 12, color: '#94a3b8' }}>共 {tasks.length} 條</span>
+        </div>
+        <button type="button" className="po-btn sec" onClick={() => setShowSettings(v => !v)}>
+          {showSettings ? '收起設定' : `${dlConfig.maxTasks}集×${dlConfig.maxSegments}線 ⚙`}
+        </button>
       </div>
+
+      {showSettings && (
+        <div className="po-cfg">
+          <div className="po-cfg-row">
+            <span>同時下載集數</span>
+            <div className="po-chips">
+              {[1, 2, 3, 4].map(n => (
+                <button key={n} type="button" className={dlConfig.maxTasks === n ? 'po-chip on' : 'po-chip'} onClick={() => void saveConfig({ maxTasks: n })}>{n}</button>
+              ))}
+            </div>
+          </div>
+          <div className="po-cfg-row">
+            <span>每集連線數</span>
+            <div className="po-chips">
+              {[1, 2, 4, 6, 8].map(n => (
+                <button key={n} type="button" className={dlConfig.maxSegments === n ? 'po-chip on' : 'po-chip'} onClick={() => void saveConfig({ maxSegments: n })}>{n}</button>
+              ))}
+            </div>
+          </div>
+          <div style={{ fontSize: 11, color: '#94a3b8' }}>
+            如果常遇到 HTTP 502，建議揀「1 集 × 2 線」；改完即時生效，新下載或重試會用新設定。
+          </div>
+        </div>
+      )}
 
       {selectMode && (
         <div className="po-batch">
