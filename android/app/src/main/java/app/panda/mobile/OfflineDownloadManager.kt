@@ -47,6 +47,12 @@ internal class OfflineDownloadManager(
     private val stopReasons = ConcurrentHashMap<String, StopReason>()
     private val activeTasks = ConcurrentHashMap<String, Future<*>>()
     private val runningTasks = ConcurrentHashMap.newKeySet<String>()
+    private val thumbClient by lazy {
+        httpClient.newBuilder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()
+    }
+    private val playlistClient by lazy {
+        httpClient.newBuilder().connectTimeout(8, TimeUnit.SECONDS).readTimeout(12, TimeUnit.SECONDS).build()
+    }
 
     init {
         if (!rootDir.exists()) rootDir.mkdirs()
@@ -176,6 +182,8 @@ internal class OfflineDownloadManager(
             addProperty("hasThumb", savedHasThumb)
             addProperty("duration", savedDuration)
             addProperty("position", savedPosition)
+            addProperty("completedAt", 0L)
+            addProperty("needsSwitch", false)
         })
 
         val future = taskExecutor.submit {
@@ -397,7 +405,7 @@ internal class OfflineDownloadManager(
             .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36")
             .header("Accept", "image/webp,image/apng,image/*,*/*;q=0.8").build()
         val tmp = File(dest.parentFile, "${dest.name}.part")
-        httpClient.newCall(req).execute().use { resp ->
+        thumbClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return false
             val body = resp.body ?: return false
             var written = 0L
@@ -603,17 +611,17 @@ internal class OfflineDownloadManager(
 
     private fun fetchTextWithRetry(taskId: String, url: String, headers: Map<String, String>, cancelFlag: AtomicBoolean): Pair<String, String> {
         var lastError: Exception? = null
-        repeat(5) { attempt ->
+        repeat(2) { attempt ->
             throwIfStopped(taskId, cancelFlag)
             try {
-                httpClient.newCall(buildRequest(url, headers)).execute().use { resp ->
+                playlistClient.newCall(buildRequest(url, headers)).execute().use { resp ->
                     if (!resp.isSuccessful) throw HttpStatusException(resp.code, "清單錯誤：HTTP ${resp.code}")
                     return resp.request.url.toString() to (resp.body?.string() ?: throw IOException("清單錯誤：空白播放清單"))
                 }
             } catch (e: PausedException) { throw e }
             catch (e: CancelledException) { throw e }
-            catch (e: HttpStatusException) { lastError = e; if (e.code !in RETRYABLE_HTTP_CODES || attempt >= 4) throw e }
-            catch (e: Exception) { lastError = IOException("清單錯誤：${e.message ?: "連線失敗"}"); if (attempt >= 4) throw lastError!! }
+            catch (e: HttpStatusException) { lastError = e; if (e.code !in RETRYABLE_HTTP_CODES || attempt >= 1) throw e }
+            catch (e: Exception) { lastError = IOException("清單錯誤：${e.message ?: "連線失敗"}"); if (attempt >= 1) throw lastError!! }
             sleepBackoff(taskId, attempt)
         }
         throw lastError ?: IOException("清單錯誤：下載失敗")
@@ -772,6 +780,8 @@ internal class OfflineDownloadManager(
                     if (duration != null) obj.addProperty("duration", duration)
                     if (hasThumb != null) obj.addProperty("hasThumb", hasThumb)
                     obj.addProperty("error", error); obj.addProperty("updatedAt", System.currentTimeMillis())
+                    if (status == "completed" && (obj.get("completedAt")?.asLong ?: 0L) <= 0L) obj.addProperty("completedAt", System.currentTimeMillis())
+                    obj.addProperty("needsSwitch", status == "failed")
                     writeIndexLocked(arr); return
                 }
             }
