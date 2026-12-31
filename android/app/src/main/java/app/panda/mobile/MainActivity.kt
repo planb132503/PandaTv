@@ -58,6 +58,7 @@ class MainActivity : Activity() {
     private var webFullscreen = false
     private var webFullscreenLocked = false
     private var orientationBeforeFullscreen: Int? = null
+    private var offlineAutoRotate = false
     private val tablet by lazy { hasTabletDisplay() }
     // Display rotation stalls the video surface on older phones and on Huawei
     // WebView 114 even with ample memory. Keep the portrait window on these phones.
