@@ -64,7 +64,19 @@ export interface OfflinePlayerProps {
   onSaveProgress: (position: number, duration: number) => void
   onClose: () => void
 }
-
+async function setOfflineSensor(enabled: boolean) {
+  try {
+    const res = await fetch('/__panda/config.json')
+    if (!res.ok) return
+    const cfg = (await res.json()) as { token?: string; platform?: string; origin?: string }
+    if (cfg.platform !== 'android' || !cfg.token) return
+    await fetch(`${cfg.origin || window.location.origin}/__panda/native/offline-sensor`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cfg.token },
+      body: JSON.stringify({ enabled }),
+    })
+  } catch { /* ignore */ }
+}
 export function OfflinePlayer({
   title,
   url,
@@ -236,10 +248,12 @@ export function OfflinePlayer({
   useEffect(() => {
     mounted.current = true
     document.documentElement.dataset.offlinePlaying = ''
+    void setOfflineSensor(true)
     wake()
     return () => {
       mounted.current = false
       delete document.documentElement.dataset.offlinePlaying
+      void setOfflineSensor(false)
       clearTimeout(idleTimer.current)
       clearTimeout(osdTimer.current)
       if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
