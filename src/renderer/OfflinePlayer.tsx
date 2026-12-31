@@ -29,6 +29,20 @@ const PICTURE_ITEMS: { value: VideoFitMode; label: string }[] = [
 ]
 const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value))
 
+async function setOfflineSensor(enabled: boolean) {
+  try {
+    const res = await fetch('/__panda/config.json')
+    if (!res.ok) return
+    const cfg = (await res.json()) as { token?: string; platform?: string; origin?: string }
+    if (cfg.platform !== 'android' || !cfg.token) return
+    await fetch(`${cfg.origin || window.location.origin}/__panda/native/offline-sensor`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cfg.token },
+      body: JSON.stringify({ enabled }),
+    })
+  } catch { /* ignore */ }
+}
+
 function LockedScreen({ onUnlock }: { onUnlock: () => void }) {
   const [visible, setVisible] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined)
@@ -64,19 +78,7 @@ export interface OfflinePlayerProps {
   onSaveProgress: (position: number, duration: number) => void
   onClose: () => void
 }
-async function setOfflineSensor(enabled: boolean) {
-  try {
-    const res = await fetch('/__panda/config.json')
-    if (!res.ok) return
-    const cfg = (await res.json()) as { token?: string; platform?: string; origin?: string }
-    if (cfg.platform !== 'android' || !cfg.token) return
-    await fetch(`${cfg.origin || window.location.origin}/__panda/native/offline-sensor`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cfg.token },
-      body: JSON.stringify({ enabled }),
-    })
-  } catch { /* ignore */ }
-}
+
 export function OfflinePlayer({
   title,
   url,
@@ -239,7 +241,6 @@ export function OfflinePlayer({
     onClose()
   }
 
-  // 返回鍵：先解鎖 -> 再退全螢幕 -> 最後關閉播放器
   useBackHandler(true, leave)
   useBackHandler(fullscreen, () => {
     void window.panda?.window.fullscreen(false).catch(err => notify(errorText(err)))
@@ -263,7 +264,6 @@ export function OfflinePlayer({
     }
   }, [])
 
-  // 載入離線影片（HLS 用動態 import hls.js，MP4 直接播）
   useEffect(() => {
     const v = video.current
     if (!v) return
@@ -386,7 +386,6 @@ export function OfflinePlayer({
     }
   }, [url, type])
 
-  // 流暢更新進度條（同原版 Player.tsx 一致）
   useEffect(() => {
     const v = video.current
     if (!v || suspendTimeline) return
@@ -481,7 +480,7 @@ export function OfflinePlayer({
     setTimelineDrag(null)
   }
 
-  const frameStyle = videoFrameStyle(fitMode, zoom, Boolean(fullscreenView))
+  const frameStyle = videoFrameStyle(fitMode, zoom, true)
   const pinchText = gestures.zooming
     ? gestures.zooming.snapped === 'contain' ? extra.pictureRestored
       : gestures.zooming.snapped === 'cover' ? extra.pictureFilled
@@ -501,20 +500,16 @@ export function OfflinePlayer({
     : null
 
   const host = (document.querySelector('.app') as HTMLElement | null) ?? document.body
+
   return createPortal(
     <div
-      className="mobile-watch"
-      style={{ position: 'fixed', inset: 0, zIndex: 50, background: '#000' }}
-      data-fullscreen={dataAttr(fullscreen)}
-      data-fullscreen-view={dataAttr(fullscreenView)}
+      className="mobile-watch offline-player-shell"
+      data-fullscreen=""
+      data-fullscreen-view=""
       data-rotate-player={dataAttr(rotatePlayer)}
-      data-animate-rotation={dataAttr(Boolean(window.panda?.window.animatePlayerRotation))}
     >
-      <div
-        className="mobile-watch__stage"
-        style={fullscreenView ? undefined : { height: '100%', maxHeight: 'none', aspectRatio: 'auto', flex: '1 1 auto' }}
-      >
-        <div className="mobile-watch__player" style={{ height: '100%' }}>
+      <div className="mobile-watch__stage">
+        <div className="mobile-watch__player">
           <div
             className="player"
             ref={root}
