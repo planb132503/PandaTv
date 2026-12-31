@@ -1,7 +1,6 @@
 package app.panda.mobile
 
 import android.app.Activity
-import android.app.ActivityManager
 import android.content.ClipData
 import android.content.res.Configuration
 import android.content.Intent
@@ -60,20 +59,8 @@ class MainActivity : Activity() {
     private var orientationBeforeFullscreen: Int? = null
     private var offlineAutoRotate = false
     private val tablet by lazy { hasTabletDisplay() }
-    // Display rotation stalls the video surface on older phones and on Huawei
-    // WebView 114 even with ample memory. Keep the portrait window on these phones.
     private enum class PlayerRotation { SYSTEM, INSTANT, ANIMATED }
-    private val playerRotation by lazy {
-        if (tablet) return@lazy PlayerRotation.SYSTEM
-        val memory = getSystemService(ActivityManager::class.java)
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.Q ||
-            memory?.isLowRamDevice == true || (memory != null && memory.memoryClass <= 128)
-        ) return@lazy PlayerRotation.INSTANT
-        val provider = WebView.getCurrentWebViewPackage()
-        if (provider?.packageName == "com.huawei.webview" && provider.versionName?.startsWith("114.") == true) {
-            PlayerRotation.ANIMATED
-        } else PlayerRotation.SYSTEM
-    }
+    private val playerRotation = PlayerRotation.SYSTEM
     private val rotatePlayerInPage get() = playerRotation != PlayerRotation.SYSTEM
     private var reverseLandscape = false
     private val playerSensor by lazy {
