@@ -17,6 +17,7 @@ interface OfflineTask {
   localEntry: string
   error: string
   updatedAt: number
+  completedAt?: number
   sourceUrl?: string
   showId?: string
   episode?: number
@@ -408,7 +409,13 @@ export function OfflineDownloadsPage() {
   }, [loadTasks, confirmState, renameState, menuTask, playing])
 
   const activeTasks = useMemo(() => tasks.filter(t => t.status !== 'completed'), [tasks])
-  const doneTasks = useMemo(() => tasks.filter(t => t.status === 'completed'), [tasks])
+  const doneTasks = useMemo(
+    () =>
+      tasks
+        .filter(t => t.status === 'completed')
+        .sort((a, b) => (b.completedAt || b.updatedAt || 0) - (a.completedAt || a.updatedAt || 0)),
+    [tasks],
+  )
   const visibleTasks = tab === 'active' ? activeTasks : doneTasks
 
   const saveProgress = useCallback((taskId: string, position: number, duration: number) => {
