@@ -63,17 +63,39 @@ class MainActivity : Activity() {
     private val playerRotation = PlayerRotation.SYSTEM
     private val rotatePlayerInPage get() = playerRotation != PlayerRotation.SYSTEM
     private var reverseLandscape = false
-    private val playerSensor by lazy {
+
+    private var pendingOrientationTarget: Int? = null
+    private var pendingOrientationSince = 0L
+    private val autoRotateListener by lazy {
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
-                if (!webFullscreen || webFullscreenLocked || customView != null) return
-                when (orientation) {
-                    in 60..120 -> setReverseLandscape(true)
-                    in 240..300 -> setReverseLandscape(false)
+                if (orientation == ORIENTATION_UNKNOWN || isTabletScreen() || webFullscreenLocked || customView != null) return
+                if (!webFullscreen && !offlineAutoRotate) return
+                if (!isSystemAutoRotateEnabled()) {
+                    pendingOrientationTarget = null
+                    return
+                }
+                val desired = when (orientation) {
+                    in 65..115, in 245..295 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    in 0..25, in 335..360 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    else -> return
+                }
+                if (desired == requestedOrientation) {
+                    pendingOrientationTarget = null
+                    return
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (pendingOrientationTarget != desired) {
+                    pendingOrientationTarget = desired
+                    pendingOrientationSince = now
+                } else if (now - pendingOrientationSince >= 250L) {
+                    pendingOrientationTarget = null
+                    requestedOrientation = desired
                 }
             }
         }
     }
+
     private var lastInsetsCss: String = ""
     private var backInvokedCallback: Any? = null
     private var backInFlight: Boolean = false
@@ -178,7 +200,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (rotatePlayerInPage && webFullscreen && !webFullscreenLocked && customView == null) playerSensor.enable()
+        syncAutoRotate()
         val pending = pendingInstallApk
         val updater = mobileUpdater
         if (pending != null && updater != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
@@ -194,7 +216,6 @@ class MainActivity : Activity() {
                         }
                     }
                 } catch (_: Exception) {
-                    // A stale update file must never terminate the app.
                 }
             }, "panda-install-resume").apply {
                 isDaemon = true
@@ -204,7 +225,8 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        if (rotatePlayerInPage && webFullscreen) playerSensor.disable()
+        autoRotateListener.disable()
+        pendingOrientationTarget = null
         super.onPause()
     }
 
@@ -215,11 +237,13 @@ class MainActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (webFullscreenLocked && !rotatePlayerInPage) updateFullscreenOrientation(newConfig.orientation)
+        if (webFullscreenLocked) updateFullscreenOrientation(newConfig.orientation)
         if (webFullscreen || customView != null) hideSystemBars()
+        syncAutoRotate()
     }
 
     override fun onDestroy() {
+        autoRotateListener.disable()
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -317,14 +341,31 @@ class MainActivity : Activity() {
             if (!::webView.isInitialized || isFinishing || isDestroyed) return
             webView.evaluateJavascript(script) { value -> callback?.invoke(value) }
         } catch (_: Exception) {
-            // The WebView can be torn down between the check and the call.
+        }
+    }
+
+    private fun isTabletScreen(): Boolean = resources.configuration.smallestScreenWidthDp >= 600
+
+    private fun isSystemAutoRotateEnabled(): Boolean = try {
+        Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0) == 1
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun syncAutoRotate() {
+        val want = !isTabletScreen() && (webFullscreen || offlineAutoRotate) && !webFullscreenLocked && customView == null
+        if (want) {
+            autoRotateListener.enable()
+        } else {
+            autoRotateListener.disable()
+            pendingOrientationTarget = null
+            pendingOrientationSince = 0L
         }
     }
 
     @Suppress("DEPRECATION")
     private fun hasTabletDisplay(): Boolean {
         if (resources.configuration.smallestScreenWidthDp >= 600) return true
-        // A narrow launch window or increased display size can report sw < 600 on a tablet.
         val shortSide = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = windowManager.maximumWindowMetrics.bounds
             minOf(bounds.width(), bounds.height())
@@ -504,9 +545,14 @@ class MainActivity : Activity() {
                 val enabled = action.payload.get("enabled")?.asBoolean ?: false
                 offlineAutoRotate = enabled
                 if (!webFullscreen && customView == null) {
-                    val target = if (enabled || tablet) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    val target = when {
+                        isTabletScreen() -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                        enabled && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
                     if (requestedOrientation != target) requestedOrientation = target
                 }
+                syncAutoRotate()
             }
             "open-url" -> {
                 val url = action.payload.get("url")?.asString ?: return
@@ -518,10 +564,11 @@ class MainActivity : Activity() {
     }
 
     private fun updateFullscreenOrientation(orientation: Int) {
-        val target = if (webFullscreenLocked) {
-            ActivityInfo.SCREEN_ORIENTATION_LOCKED
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+        val target = when {
+            webFullscreenLocked -> ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            isTabletScreen() -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            orientation == Configuration.ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         if (requestedOrientation != target) requestedOrientation = target
     }
@@ -529,7 +576,6 @@ class MainActivity : Activity() {
     private fun setReverseLandscape(reverse: Boolean) {
         if (reverseLandscape == reverse) return
         reverseLandscape = reverse
-        // Keep logical touch coordinates and cutout insets in the same space.
         webView.rotation = if (reverse) 180f else 0f
         rootLayout.requestApplyInsets()
     }
@@ -537,18 +583,11 @@ class MainActivity : Activity() {
     private fun updateFullscreenMode() {
         val enabled = webFullscreen || customView != null
         val previousOrientation = orientationBeforeFullscreen
-        val local = rotatePlayerInPage && webFullscreen && customView == null
-        if (rotatePlayerInPage) {
-            if (local && !webFullscreenLocked) playerSensor.enable() else playerSensor.disable()
-            if (!local) setReverseLandscape(false)
-        }
         if (enabled) {
             if (previousOrientation == null) orientationBeforeFullscreen = requestedOrientation
-            if (!local) updateFullscreenOrientation(resources.configuration.orientation)
-            else if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            }
+            updateFullscreenOrientation(resources.configuration.orientation)
         }
+        syncAutoRotate()
         if (enabled == (previousOrientation != null)) return
 
         val controller = WindowInsetsControllerCompat(window, window.decorView)
@@ -557,7 +596,11 @@ class MainActivity : Activity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else if (previousOrientation != null) {
             orientationBeforeFullscreen = null
-            val restore = if (offlineAutoRotate || tablet) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            val restore = when {
+                isTabletScreen() -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                offlineAutoRotate && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
             if (requestedOrientation != restore) requestedOrientation = restore
             controller.show(WindowInsetsCompat.Type.systemBars())
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -573,7 +616,6 @@ class MainActivity : Activity() {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: Exception) {
-            // No browser installed
         }
     }
 
