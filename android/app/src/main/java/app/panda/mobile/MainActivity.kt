@@ -513,6 +513,14 @@ class MainActivity : Activity() {
                 webFullscreenLocked = webFullscreen && action.payload.get("locked")?.asBoolean == true
                 updateFullscreenMode()
             }
+            "offline-sensor" -> {
+                val enabled = action.payload.get("enabled")?.asBoolean ?: false
+                offlineAutoRotate = enabled
+                if (!webFullscreen && customView == null) {
+                    val target = if (enabled || tablet) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    if (requestedOrientation != target) requestedOrientation = target
+                }
+            }
             "open-url" -> {
                 val url = action.payload.get("url")?.asString ?: return
                 if (LocalProxyServer.isHttpUrl(url)) {
@@ -523,11 +531,10 @@ class MainActivity : Activity() {
     }
 
     private fun updateFullscreenOrientation(orientation: Int) {
-        // The lock can arrive while the phone still shows the CSS-rotated portrait view.
-        val target = if (webFullscreenLocked && orientation == Configuration.ORIENTATION_LANDSCAPE) {
+        val target = if (webFullscreenLocked) {
             ActivityInfo.SCREEN_ORIENTATION_LOCKED
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         }
         if (requestedOrientation != target) requestedOrientation = target
     }
@@ -563,7 +570,8 @@ class MainActivity : Activity() {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else if (previousOrientation != null) {
             orientationBeforeFullscreen = null
-            if (requestedOrientation != previousOrientation) requestedOrientation = previousOrientation
+            val restore = if (offlineAutoRotate || tablet) ActivityInfo.SCREEN_ORIENTATION_FULL_USER else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            if (requestedOrientation != restore) requestedOrientation = restore
             controller.show(WindowInsetsCompat.Type.systemBars())
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
