@@ -41,6 +41,16 @@ jobs:
       - name: Build mobile web bundle
         run: npm run build:mobile
 
+      - name: Use official Maven repos on runner
+        run: |
+          find android -maxdepth 4 \( -name '*.gradle' -o -name '*.gradle.kts' \) -type f -exec sed -i \
+            -e 's|https\?://maven.aliyun.com/repository/google|https://dl.google.com/dl/android/maven2|g' \
+            -e 's|https\?://maven.aliyun.com/repository/public|https://repo.maven.apache.org/maven2|g' \
+            -e 's|https\?://maven.aliyun.com/repository/central|https://repo.maven.apache.org/maven2|g' \
+            -e 's|https\?://maven.aliyun.com/repository/gradle-plugin|https://plugins.gradle.org/m2|g' \
+            -e 's|https\?://maven.aliyun.com/repository/jcenter|https://repo.maven.apache.org/maven2|g' \
+            {} +
+
       - name: Build debug-signed APK
         working-directory: android
         run: |
