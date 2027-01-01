@@ -29,16 +29,21 @@ const PICTURE_ITEMS: { value: VideoFitMode; label: string }[] = [
 ]
 const clamp = (value: number, min = 0, max = 1) => Math.min(max, Math.max(min, value))
 
-async function setOfflineSensor(enabled: boolean) {
+let cachedNativeCfg: { token: string; origin: string } | null = null
+
+async function postNative(name: string, payload: Record<string, unknown>) {
   try {
-    const res = await fetch('/__panda/config.json')
-    if (!res.ok) return
-    const cfg = (await res.json()) as { token?: string; platform?: string; origin?: string }
-    if (cfg.platform !== 'android' || !cfg.token) return
-    await fetch(`${cfg.origin || window.location.origin}/__panda/native/offline-sensor`, {
+    if (!cachedNativeCfg) {
+      const res = await fetch('/__panda/config.json')
+      if (!res.ok) return
+      const data = (await res.json()) as { token?: string; platform?: string; origin?: string }
+      if (data.platform !== 'android' || !data.token) return
+      cachedNativeCfg = { token: data.token, origin: data.origin || window.location.origin }
+    }
+    await fetch(`${cachedNativeCfg.origin}/__panda/native/${name}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cfg.token },
-      body: JSON.stringify({ enabled }),
+      headers: { 'Content-Type': 'application/json', 'X-Panda-Token': cachedNativeCfg.token },
+      body: JSON.stringify(payload),
     })
   } catch { /* ignore */ }
 }
@@ -246,15 +251,21 @@ export function OfflinePlayer({
     void window.panda?.window.fullscreen(false).catch(err => notify(errorText(err)))
   })
 
+  // 同步隱藏／顯示手機頂部通知與電量條（跟住時間軸同 3 個掣一齊顯隱）
+  useEffect(() => {
+    void postNative('offline-bars', { hidden: hideControls })
+  }, [hideControls])
+
   useEffect(() => {
     mounted.current = true
     document.documentElement.dataset.offlinePlaying = ''
-    void setOfflineSensor(true)
+    void postNative('offline-sensor', { enabled: true })
     wake()
     return () => {
       mounted.current = false
       delete document.documentElement.dataset.offlinePlaying
-      void setOfflineSensor(false)
+      void postNative('offline-bars', { hidden: false })
+      void postNative('offline-sensor', { enabled: false })
       clearTimeout(idleTimer.current)
       clearTimeout(osdTimer.current)
       if (seekDragFrame.current) cancelAnimationFrame(seekDragFrame.current)
