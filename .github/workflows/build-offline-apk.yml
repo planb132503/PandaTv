@@ -51,51 +51,15 @@ jobs:
             -e 's|https\?://maven.aliyun.com/repository/jcenter|https://repo.maven.apache.org/maven2|g' \
             {} +
 
-
-
-      - name: Build debug APK
+      - name: Build debug-signed APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
 
-      - name: Sign APK with fixed keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          set -e
-          OUT_DIR="android/app/build/outputs/apk/signed"
-          mkdir -p "$OUT_DIR"
-          IN_APK="$(find android/app/build/outputs/apk/debug -maxdepth 1 -name '*.apk' | head -n 1)"
-          test -n "$IN_APK"
-
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "WARNING: KEYSTORE_B64 not set, uploading temporary debug-signed APK."
-            cp "$IN_APK" "$OUT_DIR/PandaTv-offline.apk"
-            exit 0
-          fi
-
-          KS_PATH="$RUNNER_TEMP/panda-signing.jks"
-          trap 'rm -f "$KS_PATH"' EXIT
-          printf '%s' "$KEYSTORE_B64" | tr -d '\n\r ' | base64 -d > "$KS_PATH"
-
-          APKSIGNER="${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools/37.0.0/apksigner"
-          "$APKSIGNER" sign \
-            --ks "$KS_PATH" \
-            --ks-key-alias "$KEY_ALIAS" \
-            --ks-pass "env:KEYSTORE_PASSWORD" \
-            --key-pass "env:KEY_PASSWORD" \
-            --out "$OUT_DIR/PandaTv-offline.apk" \
-            "$IN_APK"
-
-          "$APKSIGNER" verify --print-certs "$OUT_DIR/PandaTv-offline.apk"
-
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: PandaTv-Offline-APK
-          path: android/app/build/outputs/apk/signed/*.apk
+          path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
