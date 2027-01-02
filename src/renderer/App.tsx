@@ -404,7 +404,7 @@ function AppContent() {
   const mobileWatch = mobile && Boolean(playing || detailing)
   // The root transform, player controls and gesture coordinates must switch together.
   const rotatePlayerInPage = isPhone && window.panda.window.rotatePlayerInPage
-  const fullscreenView = useFullscreenLayout(windowState.fullscreen, mobileWatch && !rotatePlayerInPage ? undefined : windowState.fullscreen)
+  const fullscreenView = useFullscreenLayout(windowState.fullscreen, windowState.fullscreen)
   const appFullscreen = windowState.fullscreen && fullscreenView && !rotatePlayerInPage
   const searchQuery = route.path === '/search' ? searchTerm(route.query.get('q') ?? '') : ''
   const [phoneSearchOpen, setPhoneSearchOpen] = useState(false)
